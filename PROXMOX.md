@@ -2,6 +2,12 @@
 
 Discord bot 本体と TM-T70II への印刷を Debian 13 standard CT 内で完結させる構成です。Windows VM と OPOS ブリッジは不要です。
 
+## 運用上の固定事項
+
+本番botの実行場所はProxmox上のDebian CTです。Windows側のbot、Windows印刷ブリッジ、自動起動タスクは起動しません。Windowsでこのリポジトリを`npm start`しても、設定読み込み時に停止します。
+
+障害調査は、Windows側の画面やログから始めず、Proxmox hostから対象CTと`discord-printer-bot.service`の状態を確認します。
+
 ## 全体構成
 
 ```text
@@ -114,6 +120,14 @@ sudo /opt/discord-printer-bot/tools/update-debian.sh
 リポジトリ、実行ユーザー、サービス名、ブランチを変更する場合は、それぞれ`DISCORD_PRINTER_REPO_DIR`、`DISCORD_PRINTER_BOT_USER`、`DISCORD_PRINTER_SERVICE`、`DISCORD_PRINTER_BRANCH`を指定します。
 
 ## 動作確認
+
+本番の状態確認はProxmox hostからCTへ入って実行します。CT IDは`pct list`で確認し、`<CT_ID>`を実際のIDに置き換えてください。
+
+```bash
+pct list
+pct exec <CT_ID> -- systemctl status discord-printer-bot --no-pager
+pct exec <CT_ID> -- journalctl -u discord-printer-bot -n 100 --no-pager -o cat
+```
 
 状態確認:
 

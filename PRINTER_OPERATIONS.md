@@ -6,6 +6,18 @@
 
 ## 最初に押さえる原則
 
+### 本番botはProxmox Debian CTだけで動かす
+
+このプロジェクトの本番botはProxmox上のDebian CT内の`discord-printer-bot.service`です。Windows側のbotや印刷ブリッジは本番経路に含めません。
+
+「アプリケーションが応答しませんでした」などDiscord上の症状を調べるときは、まずProxmox hostからCTのsystemd状態とjournalを確認します。Windows側の起動状態、Windows側のトークン、Windows側のログを先に原因と判断しません。
+
+```bash
+pct list
+pct exec <CT_ID> -- systemctl status discord-printer-bot --no-pager
+pct exec <CT_ID> -- journalctl -u discord-printer-bot -n 100 --no-pager -o cat
+```
+
 プリンター操作では、次の4段階を分けて確認します。
 
 1. 設定値が意図した値になっている

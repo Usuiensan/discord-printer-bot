@@ -6,6 +6,12 @@
 Proxmox 上の Debian 13 standard CT だけで bot と USB プリンタ印刷を動かす構成は [PROXMOX.md](PROXMOX.md) を参照してください。
 ESC/POS、文字・画像、カット、状態監視、障害切り分けを横断した知見は [PRINTER_OPERATIONS.md](PRINTER_OPERATIONS.md) にまとめています。
 
+## 本番の実行場所
+
+本番のDiscord botはProxmox上のDebian CTでのみ実行します。Windows側のbot、Windows印刷ブリッジ、自動起動タスクは使用しません。Windowsで起動を試みても、設定読み込み時に停止します。
+
+稼働確認や障害調査では、最初にProxmox hostからCT内の`discord-printer-bot.service`とjournalを確認してください。Windows側のログや資格情報を本番botの証拠として扱いません。
+
 Linux 環境ではヘッダー画像と `!preview` の日本語表示用に VL Gothic を推奨します。管理者は Debian 側で `fonts-vlgothic` を入れ、`.env` に以下を設定してください。
 
 ```env

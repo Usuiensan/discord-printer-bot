@@ -1,6 +1,10 @@
 import 'dotenv/config';
 import { resolveDiscordChannelIds } from './channelConfig.js';
 
+if (process.platform === 'win32') {
+  throw new Error('WindowsではDiscord Printer Botを起動できません。Proxmox Debian CT上のsystemdサービスを使用してください。');
+}
+
 function requireEnv(name) {
   const value = process.env[name]?.trim();
   if (!value) {

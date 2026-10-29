@@ -4,6 +4,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+throw "Windows側のDiscord Printer Botは起動禁止です。Proxmox Debian CT上のsystemdサービスを使用してください。"
+
 $ProjectRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $RunDir = Join-Path $ProjectRoot "run"
 $LogDir = Join-Path $ProjectRoot "logs"
