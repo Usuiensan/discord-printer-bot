@@ -737,13 +737,15 @@ function applyEscPosTextCommand(printer, line, layoutState = createLayoutState()
         printer.align(layoutState.align);
         return { applied: true };
       case 'bold':
-        printer.bold(parseOnOff(args[0], true));
+        layoutState.bold = parseOnOff(args[0], true);
+        printer.bold(layoutState.bold);
         return { applied: true };
       case 'doublestrike':
       case 'double_strike':
         printer.doubleStrike(parseOnOff(args[0], true));
         return { applied: true };
       case 'underline':
+        layoutState.underline = args[0] === '2' || normalizeCommandName(args[0]) === 'thick' ? true : parseOnOff(args[0], true);
         printer.underline(args[0] === '2' || normalizeCommandName(args[0]) === 'thick' ? 2 : parseOnOff(args[0], true));
         return { applied: true };
       case 'invert':
@@ -785,12 +787,16 @@ function applyEscPosTextCommand(printer, line, layoutState = createLayoutState()
         return { applied: true };
       case 'normal':
         layoutState.align = 'left';
+        layoutState.bold = false;
+        layoutState.underline = false;
         layoutState.small = false;
         layoutState.sizeX = 1;
         printer.bold(false).underline(false).invert(false).rotate90(false).upsideDown(false).smallText(false).size(1, 1).align('left');
         return { applied: true };
       case 'reset':
         layoutState.align = 'left';
+        layoutState.bold = false;
+        layoutState.underline = false;
         layoutState.small = false;
         layoutState.sizeX = 1;
         printer.initialize();
@@ -1137,7 +1143,7 @@ async function printReceiptRowCommand(printer, body, warnings, layoutState, opti
 
   if (!right || rightColumns >= columns - 1) {
     for (const outputLine of formatReceiptRow(left, right, columns)) {
-      printStyledTextLine(printer, outputLine, warnings);
+      printStyledTextLine(printer, outputLine, warnings, layoutState);
     }
     return;
   }
@@ -1145,13 +1151,13 @@ async function printReceiptRowCommand(printer, body, warnings, layoutState, opti
   const leftColumns = Math.max(1, columns - rightColumns - 1);
   const leftLines = wrapText(left, leftColumns);
   for (let index = 0; index < leftLines.length - 1; index += 1) {
-    printStyledTextLine(printer, leftLines[index], warnings);
+    printStyledTextLine(printer, leftLines[index], warnings, layoutState);
   }
 
   const lastLeft = leftLines.at(-1) ?? '';
-  printStyledTextInline(printer, lastLeft, warnings);
+  printStyledTextInline(printer, lastLeft, warnings, layoutState);
   printer.absolutePosition(rowRightStartDots(right, layoutState, printer.widthDots));
-  printStyledTextInline(printer, right, warnings);
+  printStyledTextInline(printer, right, warnings, layoutState);
   printer.feed(1);
 }
 
@@ -1233,7 +1239,7 @@ export function formatReceiptRow(left, right, columns) {
   return [...leftLines, `${lastLeft}${' '.repeat(spaces)}${right}`];
 }
 
-function renderPreviewReceiptRow(body, layoutState) {
+export function renderPreviewReceiptRow(body, layoutState) {
   const separator = body.indexOf('|');
   if (separator < 0) throw new Error('row needs "|" separator');
 
@@ -1247,15 +1253,18 @@ function renderPreviewReceiptRow(body, layoutState) {
 
   const leftColumns = Math.max(1, columns - rightWidth - 1);
   const leftLines = wrapText(left, leftColumns);
-  const rows = leftLines.slice(0, -1).map((line) => previewLine(previewPrintableText(line), layoutState));
+  const rows = leftLines.slice(0, -1).map((line) => previewLine(previewPrintableText(line), layoutState, {
+    bold: layoutState.bold || hasWholeBoldMarker(line),
+    underline: layoutState.underline || hasWholeUnderlineMarker(line)
+  }));
   const lastLeft = leftLines.at(-1) ?? '';
   rows.push(previewLine('', layoutState, {
     segments: [
       {
         text: previewPrintableText(lastLeft),
         align: 'left',
-        bold: layoutState.bold,
-        underline: layoutState.underline
+        bold: layoutState.bold || hasWholeBoldMarker(lastLeft),
+        underline: layoutState.underline || hasWholeUnderlineMarker(lastLeft)
       },
       {
         text: previewPrintableText(right),
@@ -1415,20 +1424,32 @@ function printTextLine(printer, line, warnings) {
   printer.line(line);
 }
 
-function printStyledTextLine(printer, line, warnings) {
-  printStyledTextInline(printer, line, warnings);
+function printStyledTextLine(printer, line, warnings, baseStyle = {}) {
+  printStyledTextInline(printer, line, warnings, baseStyle);
   printer.feed(1);
 }
 
-function printStyledTextInline(printer, line, warnings) {
+function printStyledTextInline(printer, line, warnings, baseStyle = {}) {
+  const base = { bold: Boolean(baseStyle.bold), underline: Boolean(baseStyle.underline) };
+  const current = { ...base };
   const tokens = parseDiscordStyleTokens(line);
   for (const token of tokens) {
-    if (token.bold) printer.bold(true);
-    if (token.underline) printer.underline(true);
+    const desired = {
+      bold: base.bold || token.bold,
+      underline: base.underline || token.underline
+    };
+    if (desired.bold !== current.bold) {
+      printer.bold(desired.bold);
+      current.bold = desired.bold;
+    }
+    if (desired.underline !== current.underline) {
+      printer.underline(desired.underline);
+      current.underline = desired.underline;
+    }
     printTextInline(printer, token.text, warnings);
-    if (token.underline) printer.underline(false);
-    if (token.bold) printer.bold(false);
   }
+  if (current.bold !== base.bold) printer.bold(base.bold);
+  if (current.underline !== base.underline) printer.underline(base.underline);
 }
 
 function printTextInline(printer, text, warnings) {
@@ -1600,7 +1621,7 @@ export function parseDiscordStyleTokens(line) {
 
 async function printStyledTextLineWithFallback(printer, line, warnings, options = {}) {
   if (!shouldRenderTextAsImage(line, options.config)) {
-    printStyledTextLine(printer, line, warnings);
+    printStyledTextLine(printer, line, warnings, options.layoutState ?? {});
     return;
   }
 
