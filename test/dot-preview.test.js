@@ -59,3 +59,19 @@ test('dot preview canvas is exactly the print width in dots', async () => {
   assert.ok(blackPixels > 2000, `expected real barcode/text dots, got ${blackPixels}`);
   assert.equal(info.width, 416);
 });
+
+test('dot glyphs come from the bundled Shinonome bitmap font', async () => {
+  const { getDotGlyph } = await import('../src/dotFont.js');
+  const kanji = await getDotGlyph('あ');
+  assert.equal(kanji.width, 16);
+  assert.equal(kanji.height, 16);
+  assert.ok(kanji.rows.some((row) => row !== 0), 'kanji glyph must have ink');
+  const ascii = await getDotGlyph('A');
+  assert.equal(ascii.width, 8);
+  assert.ok(ascii.rows.some((row) => row !== 0));
+  const kana = await getDotGlyph('ｱ');
+  assert.equal(kana.width, 8);
+  const yen = await getDotGlyph('¥');
+  assert.equal(yen.width, 8);
+  assert.ok(yen.rows.some((row) => row !== 0), 'yen sign resolves to the 0x5C glyph');
+});
