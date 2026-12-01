@@ -39,7 +39,7 @@ test('preview layout centers mixed Japanese text using calculated pixel width', 
   assert.equal(runs[0].x, 144);
 });
 
-test('preview layout uses Font B 42-column half-width advances for small text', () => {
+test('preview layout uses Font B 8-dot half-width advances for small text', () => {
   const runs = layoutPreviewTextRuns({
     text: 'ABCあ',
     align: 'left',
@@ -52,7 +52,7 @@ test('preview layout uses Font B 42-column half-width advances for small text', 
     y: 24
   });
 
-  const half = 384 / 42;
+  const half = 8; // Font B half cell is 8 dots at any printable width.
   assert.deepEqual(runs.map((run) => run.x), [0, half, half * 2, half * 3]);
   assert.deepEqual(runs.map((run) => run.width), [half, half, half, half * 2]);
 });

@@ -59,7 +59,7 @@ test('text preview matches print layout for rows, rules, and blanks', async () =
   const preview = await buildPreviewText(message(`!preview\n${content}`), config);
   const lines = preview.split('\n');
   assert.match(lines[0], /^一般\s+¥1,800$/);
-  assert.equal(lines[1], '-'.repeat(32));
+  assert.equal(lines[1], '-'.repeat(34));
   assert.equal(lines[2], '');
   assert.equal(lines[3], '終わり');
 });

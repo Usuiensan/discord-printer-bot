@@ -4,7 +4,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { renderVerticallyCenteredRaster } from './rasterText.js';
 import { wrapUnicodeText } from './textLayout.js';
 
-const DEFAULT_COLUMNS = 32;
+// Font A column capacity of the TM-T70II at 416 dots (12-dot half cells).
+const DEFAULT_COLUMNS = 34;
 const PROPERTY_LINE_RE = /^\s*\{([\s\S]*)\}\s*$/;
 const HORIZONTAL_LINE_RE = /^\s*-+\s*$/;
 const CUT_LINE_RE = /^\s*=+\s*$/;
