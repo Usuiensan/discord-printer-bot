@@ -1,4 +1,5 @@
 import emojiRegex from 'emoji-regex';
+import iconv from 'iconv-lite';
 import sharp from 'sharp';
 import { existsSync, readFileSync } from 'node:fs';
 import { EscPosBuilder, normalizePrinterTextDetailed } from './escpos.js';
@@ -437,6 +438,245 @@ function previewRowText(line) {
   return formatReceiptRow(left, right, columns);
 }
 
+// Preview lines are derived from the exact ESC/POS byte stream the
+// production print pipeline produces (see buildPreviewRows), so the
+// preview follows production behavior by construction and cannot drift
+// from it the way the former parallel preview implementation did.
+export function interpretPrintBytes(bytes, config = {}) {
+  const widthDots = config.printWidthDots ?? 384;
+  const data = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes ?? []);
+  const freshState = () => ({
+    align: 'left',
+    bold: false,
+    underline: false,
+    small: false,
+    sizeX: 1,
+    sizeY: 1
+  });
+  let state = freshState();
+  const lines = [];
+  let runs = [];
+  let run = null;
+  let pendingXDots = null;
+
+  const flushRun = () => {
+    if (!run) return;
+    if (run.bytes.length > 0) {
+      // The printer's Japanese character set renders 0x5C as ¥, so the
+      // preview shows the same glyph the paper will show.
+      runs.push({ ...run, text: iconv.decode(Buffer.from(run.bytes), 'cp932').replaceAll('\\', '¥') });
+    }
+    run = null;
+  };
+  const startRun = () => {
+    if (run) return;
+    run = {
+      bytes: [],
+      bold: state.bold,
+      underline: state.underline,
+      small: state.small,
+      sizeX: state.sizeX,
+      sizeY: state.sizeY,
+      xDots: pendingXDots
+    };
+    pendingXDots = null;
+  };
+  const columnsFor = (s) => Math.max(1, Math.floor((s.small ? 42 : 32) / Math.max(1, s.sizeX)));
+  const runColumns = (r) => displayColumns(r.text) * Math.max(1, r.sizeX);
+
+  const endLine = (always) => {
+    flushRun();
+    if (runs.length === 0) {
+      if (always) lines.push(previewLine('', state));
+      return;
+    }
+    const buildPart = (partRuns) => {
+      let text = '';
+      const charStyles = [];
+      let currentColumn = 0;
+      for (const r of partRuns) {
+        if (r.xDots != null) {
+          const columnDots = widthDots / columnsFor(r);
+          const startColumn = Math.round(r.xDots / columnDots);
+          const pad = Math.max(0, startColumn - currentColumn);
+          if (pad > 0) {
+            text += ' '.repeat(pad);
+            for (let p = 0; p < pad; p += 1) charStyles.push({ bold: false, underline: false });
+            currentColumn += pad;
+          }
+        }
+        text += r.text;
+        for (const _char of Array.from(r.text)) {
+          charStyles.push({ bold: r.bold, underline: r.underline });
+        }
+        currentColumn += runColumns(r);
+      }
+      return { text, charStyles };
+    };
+
+    const first = runs[0];
+    const lineState = {
+      align: state.align,
+      bold: false,
+      underline: false,
+      small: first.small,
+      sizeX: first.sizeX,
+      sizeY: first.sizeY
+    };
+
+    // A run positioned at the right edge (receipt rows) is kept as a
+    // right-anchored segment so the image preview anchors it to the edge
+    // instead of overflowing the padded text area.
+    const lastRun = runs.at(-1);
+    if (lastRun?.xDots != null && runs.length > 1) {
+      const totalColumns = columnsFor(lastRun);
+      const startColumn = Math.round(lastRun.xDots / (widthDots / totalColumns));
+      if (startColumn + runColumns(lastRun) >= totalColumns) {
+        const left = buildPart(runs.slice(0, -1));
+        const right = buildPart([{ ...lastRun, xDots: null }]);
+        lines.push(previewLine('', lineState, {
+          segments: [
+            { text: left.text, align: 'left', bold: false, underline: false, charStyles: left.charStyles },
+            { text: right.text, align: 'right', bold: false, underline: false, charStyles: right.charStyles }
+          ]
+        }));
+        runs = [];
+        return;
+      }
+    }
+
+    const whole = buildPart(runs);
+    lines.push(previewLine(whole.text, lineState, { charStyles: whole.charStyles }));
+    runs = [];
+  };
+
+  let absorbNextLf = false;
+  const pushBlockLine = (label) => {
+    endLine(false);
+    lines.push(previewLine(label, { ...state, align: 'center', bold: false, underline: false }));
+    // Symbols and images end with their own feed in the byte stream; that
+    // feed is the block's line advance, not a blank document line.
+    absorbNextLf = true;
+  };
+
+  let i = 0;
+  let stopped = false;
+  while (i < data.length && !stopped) {
+    const b = data[i];
+    if (b === 0x0a) {
+      if (absorbNextLf && runs.length === 0 && !run) {
+        absorbNextLf = false;
+        i += 1;
+        continue;
+      }
+      absorbNextLf = false;
+      endLine(true);
+      i += 1;
+      continue;
+    }
+    if (b === 0x1b) {
+      const cmd = data[i + 1];
+      if (cmd === 0x40) {
+        flushRun();
+        state = freshState();
+        i += 2;
+      } else if (cmd === 0x61) {
+        flushRun();
+        state.align = ['left', 'center', 'right'][data[i + 2]] ?? 'left';
+        i += 3;
+      } else if (cmd === 0x45) {
+        flushRun();
+        state.bold = data[i + 2] !== 0;
+        i += 3;
+      } else if (cmd === 0x2d) {
+        flushRun();
+        state.underline = data[i + 2] !== 0;
+        i += 3;
+      } else if (cmd === 0x4d) {
+        flushRun();
+        state.small = data[i + 2] === 1;
+        i += 3;
+      } else if (cmd === 0x24) {
+        flushRun();
+        pendingXDots = (data[i + 2] ?? 0) + (data[i + 3] ?? 0) * 256;
+        i += 4;
+      } else if (cmd === 0x44) {
+        let j = i + 2;
+        while (j < data.length && data[j] !== 0 && j - i <= 34) j += 1;
+        i = j + 1;
+      } else if (cmd === 0x69) {
+        stopped = true;
+      } else if (cmd === undefined) {
+        i += 1;
+      } else {
+        // ESC 3 / ESC R / ESC V / ESC { and any other 3-byte ESC command.
+        i += 3;
+      }
+      continue;
+    }
+    if (b === 0x1c) {
+      // FS & is 2 bytes; FS C / FS - are 3 bytes.
+      i += data[i + 1] === 0x26 ? 2 : 3;
+      continue;
+    }
+    if (b === 0x1d) {
+      const cmd = data[i + 1];
+      if (cmd === 0x21) {
+        flushRun();
+        const n = data[i + 2] ?? 0;
+        state.sizeX = (n >> 4) + 1;
+        state.sizeY = (n & 0x0f) + 1;
+        i += 3;
+      } else if (cmd === 0x6b) {
+        const m = data[i + 2] ?? 0;
+        if (m >= 65) {
+          i += 4 + (data[i + 3] ?? 0);
+        } else {
+          let j = i + 3;
+          while (j < data.length && data[j] !== 0) j += 1;
+          i = j + 1;
+        }
+        pushBlockLine(formatSymbolPreviewLines([{ type: 'barcode' }])[0]);
+      } else if (cmd === 0x76 && data[i + 2] === 0x30) {
+        const widthBytes = (data[i + 4] ?? 0) + (data[i + 5] ?? 0) * 256;
+        const height = (data[i + 6] ?? 0) + (data[i + 7] ?? 0) * 256;
+        i += 8 + widthBytes * height;
+        pushBlockLine('[画像]');
+      } else if (cmd === 0x28) {
+        const payloadLength = (data[i + 3] ?? 0) + (data[i + 4] ?? 0) * 256;
+        const cn = data[i + 5];
+        const fn = data[i + 6];
+        i += 5 + payloadLength;
+        if (fn === 0x51) {
+          const type = cn === 0x31 ? 'qr'
+            : cn === 0x30 ? 'pdf417'
+            : cn === 0x32 ? 'maxicode'
+            : cn === 0x34 ? 'composite'
+            : 'barcode';
+          pushBlockLine(formatSymbolPreviewLines([{ type }])[0]);
+        }
+      } else if (cmd === 0x56) {
+        stopped = true;
+      } else {
+        // GS H / GS w / GS h / GS B and any other 3-byte GS command.
+        i += 3;
+      }
+      continue;
+    }
+    if (b >= 0x20 || b === 0x09) {
+      startRun();
+      run.bytes.push(b);
+      i += 1;
+      continue;
+    }
+    i += 1;
+  }
+  endLine(false);
+
+  while (lines.length > 0 && lines.at(-1).text === '' && !lines.at(-1).segments) lines.pop();
+  return lines;
+}
+
 async function buildPreviewRows(message, config) {
   const previewContent = stripPreviewCommand(message.content ?? '', config.messageCommandPrefix);
   const templateOptions = parsePrintTemplateOptions(previewContent, config.messageCommandPrefix);
@@ -446,35 +686,16 @@ async function buildPreviewRows(message, config) {
     return renderReceiptLinePreview(receiptLineDocument, config);
   }
 
-  const symbolExtraction = extractSymbolMessageCommands(content, config.messageCommandPrefix);
-  const contentMessage = symbolExtraction.commands.length > 0
-    ? { ...message, content: symbolExtraction.markedText }
-    : { ...message, content };
-  const { text, imageItems, urls } = await extractMessageContent(contentMessage, config);
-  const imageState = createInlineImageState();
-  const lines = renderTextPreview(text, {
-    prefix: config.messageCommandPrefix,
-    imageItems,
-    imageState,
-    symbolCommands: symbolExtraction.commands
-  });
-
-  if (config.printUrlQr && urls.length > 0) {
-    for (const url of urls) lines.push(previewLine(`[QR: ${url}]`));
-  }
-
-  for (const item of remainingImageItems(imageItems, imageState)) {
-    if (item.label?.startsWith('[絵文字:')) {
-      lines.push(previewLine(item.label));
-    } else {
-      lines.push(previewLine(item.label ?? '[画像]'));
-    }
-  }
-
-  for (const sticker of valuesOf(message.stickers)) {
-    lines.push(previewLine('[スタンプ画像]'));
-  }
-
+  // Run the production print pipeline itself and interpret the bytes it
+  // produces. Rotation and the author header/avatar are presentation
+  // transforms of the physical printout, so they are disabled here; the
+  // document processing is identical to production.
+  const job = await buildPrintJob(
+    { ...message, content: previewContent },
+    { ...config, printRotate180: false, printAuthorAvatar: false },
+    { printHeader: false, omitCut: true }
+  );
+  const lines = interpretPrintBytes(job.bytes, config);
   return lines.length > 0 ? lines : [previewLine('[印刷できる本文がありません]')];
 }
 
@@ -636,76 +857,6 @@ function controlCommandRequiresRasterFlush(line) {
     'relative', 'rel', 'cut', 'drawer', 'pulse', 'buzzer', 'beep', 'page',
     'pagemode', 'page_mode'
   ]).has(normalizeCommandName(match[1]));
-}
-
-function renderTextPreview(text, options = {}) {
-  const printableText = formatDiscordMarkdownForPrint(text);
-  if (!printableText.trim()) return [];
-
-  const layoutState = createLayoutState();
-  const lines = [];
-
-  for (const rawLine of printableText.trim().split(/\r?\n/)) {
-    const previewOptions = { ...options, layoutState };
-    const symbolMatch = rawLine.trim().match(SYMBOL_MARKER_RE);
-    if (symbolMatch) {
-      const symbolCommand = options.symbolCommands?.[Number.parseInt(symbolMatch[1], 10)];
-      if (symbolCommand) {
-        lines.push(previewLine(formatSymbolPreviewLines([symbolCommand])[0], layoutState));
-      }
-      continue;
-    }
-    const inlineImageResult = applyPreviewInlineImageMarker(lines, rawLine, previewOptions);
-    if (inlineImageResult.applied) continue;
-
-    const imageResult = applyPreviewInlineImageCommand(lines, rawLine, previewOptions);
-    if (imageResult.applied) continue;
-    if (imageResult.error) {
-      lines.push(previewLine(`[画像コマンドエラー: ${imageResult.error}]`, layoutState));
-      continue;
-    }
-
-    const receiptResult = applyPreviewReceiptCommand(lines, rawLine, layoutState);
-    if (receiptResult.applied) continue;
-    if (receiptResult.error) {
-      lines.push(previewLine(`[レシートコマンドエラー: ${receiptResult.error}]`, layoutState));
-      continue;
-    }
-
-    const controlResult = applyPreviewControlCommand(rawLine, layoutState);
-    if (controlResult.applied) continue;
-    if (controlResult.error) {
-      lines.push(previewLine(`[ESC/POSコマンドエラー: ${controlResult.error}]`, layoutState));
-      continue;
-    }
-
-    let size = 1;
-    let isSmall = false;
-    let textToPrint = rawLine;
-
-    const matchHeading = rawLine.match(/^\u0000HEADING(\d+)\u0000(.*)$/);
-    const matchSmall = rawLine.match(/^\u0000SMALL\u0000(.*)$/);
-
-    if (matchHeading) {
-      const level = parseInt(matchHeading[1], 10);
-      size = level === 1 ? 4 : 2;
-      textToPrint = matchHeading[2];
-    } else if (matchSmall) {
-      isSmall = true;
-      textToPrint = matchSmall[1];
-    }
-
-    const maxCols = isSmall ? 42 : Math.floor(32 / size);
-    for (const line of wrapText(previewPrintableText(textToPrint), maxCols)) {
-      lines.push(previewLine(line, layoutState, {
-        sizeX: Math.max(1, (layoutState.sizeX ?? 1) * size),
-        sizeY: Math.max(1, (layoutState.sizeY ?? 1) * size),
-        small: layoutState.small || isSmall
-      }));
-    }
-  }
-
-  return lines;
 }
 
 function applyEscPosTextCommand(printer, line, layoutState = createLayoutState(), config = {}) {
@@ -1161,27 +1312,6 @@ async function printReceiptRowCommand(printer, body, warnings, layoutState, opti
   printer.feed(1);
 }
 
-function applyPreviewReceiptCommand(lines, line, layoutState) {
-  try {
-    const command = parseReceiptLayoutCommand(line);
-    if (!command) return { applied: false };
-
-    if (command.name === 'row') {
-      for (const outputLine of renderPreviewReceiptRow(command.body, layoutState)) {
-        lines.push(outputLine);
-      }
-      return { applied: true };
-    }
-
-    for (const outputLine of renderReceiptLayoutCommand(command, layoutState)) {
-      lines.push(previewLine(previewPrintableText(outputLine), layoutState));
-    }
-    return { applied: true };
-  } catch (error) {
-    return { applied: false, error: error.message };
-  }
-}
-
 function parseReceiptLayoutCommand(line) {
   const match = line.trim().match(/^!(row|rule|blank|box)(?:\s+([\s\S]*))?$/i);
   if (!match) return null;
@@ -1503,34 +1633,6 @@ async function applyInlineImageCommand(printer, line, warnings, options) {
       : undefined,
     printLabel: !command.noText
   });
-  options.imageState?.printedAttachmentIndexes.add(command.index);
-  return { applied: true };
-}
-
-function applyPreviewInlineImageMarker(lines, line, options) {
-  const match = String(line).match(INLINE_IMAGE_MARKER_RE);
-  if (!match) return { applied: false };
-
-  const [, key, label] = match;
-  const item = findInlineImageItem(options.imageItems, key);
-  lines.push(previewLine(item?.previewLabel ?? `[絵文字画像: ${label || 'emoji'}]`, options.layoutState));
-  options.imageState?.printedInlineImageKeys.add(key);
-  return { applied: true };
-}
-
-function applyPreviewInlineImageCommand(lines, line, options) {
-  const command = parseInlineImageCommandSafe(line, options.prefix);
-  if (command?.error) return { applied: false, error: command.error };
-  if (!command) return { applied: false };
-
-  const item = findAttachmentImageItem(options.imageItems, command.index);
-  if (!item) {
-    return { applied: false, error: `添付画像${command.index}がありません` };
-  }
-
-  const sizeText = command.widthPercent ? ` ${command.widthPercent}%` : '';
-  const label = command.noText ? `[画像${command.index}: ラベルなし]` : (item.label ?? `[画像${command.index}]`);
-  lines.push(previewLine(`${label}${sizeText}`, options.layoutState));
   options.imageState?.printedAttachmentIndexes.add(command.index);
   return { applied: true };
 }
