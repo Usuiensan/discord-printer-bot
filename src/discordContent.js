@@ -752,21 +752,30 @@ async function printTextBlock(printer, text, warnings, options = {}) {
   const rasterBatch = { images: [], artifacts: options.textPrintImages ?? [] };
   const blockOptions = { ...options, rasterBatch };
   const layoutState = createLayoutState();
+  let printedSymbolCount = 0;
   const rawLines = printableText.trim().split(/\r?\n/);
   for (const rawLine of rawLines) {
-    const symbolMatch = rawLine.trim().match(SYMBOL_MARKER_RE);
+    // Lines inside a >>> quote carry a '> ' prefix added by the markdown
+    // formatter; position markers must still be recognized there, or the
+    // raw marker leaks into the text and the symbol is never printed.
+    const markerLine = rawLine.replace(/^> /, '');
+    const symbolMatch = markerLine.trim().match(SYMBOL_MARKER_RE);
     if (symbolMatch) {
       await flushRasterBatch(printer, rasterBatch, options.config);
       const symbolCommand = options.symbolCommands?.[Number.parseInt(symbolMatch[1], 10)];
       if (symbolCommand) {
+        // appendSymbolItems used to add a separating feed between
+        // consecutive symbols; keep that spacing when printing in place.
+        if (printedSymbolCount > 0) printer.feed(1);
+        printedSymbolCount += 1;
         await appendSymbolItems(printer, [symbolCommand], options.config ?? {});
       }
       continue;
     }
-    if (INLINE_IMAGE_MARKER_RE.test(rawLine) || isInlineImageCommandLine(rawLine, options.prefix)) {
+    if (INLINE_IMAGE_MARKER_RE.test(markerLine) || isInlineImageCommandLine(rawLine, options.prefix)) {
       await flushRasterBatch(printer, rasterBatch, options.config);
     }
-    const inlineImageResult = await applyInlineImageMarker(printer, rawLine, warnings, {
+    const inlineImageResult = await applyInlineImageMarker(printer, markerLine, warnings, {
       ...blockOptions,
       layoutState
     });

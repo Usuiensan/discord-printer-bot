@@ -64,6 +64,49 @@ test('text preview matches print layout for rows, rules, and blanks', async () =
   assert.equal(lines[3], '終わり');
 });
 
+test('symbols inside a multiline quote still print', async () => {
+  const content = '>>> 引用です\n!qr https://example.com';
+  const job = await buildPrintJob(message(content), config, { printHeader: false });
+  assert.ok(
+    job.bytes.includes(Buffer.from([0x1d, 0x28, 0x6b])),
+    'QR byte sequence must be present even inside a >>> quote'
+  );
+  const preview = await buildPreviewText(message(`!preview\n${content}`), config);
+  assert.match(preview, /\[QRコード\]/);
+});
+
+test('consecutive symbols keep a separating feed, symbol before text does not gain one', async () => {
+  const two = await buildPrintJob(
+    message('!noheader\n!print-code code128 1111\n!print-code code128 2222'),
+    config,
+    { printHeader: false }
+  );
+  const firstGsK = two.bytes.indexOf(Buffer.from([0x1d, 0x6b, 0x49]));
+  const firstDataEnd = firstGsK + 4 + two.bytes[firstGsK + 3];
+  const secondGsK = two.bytes.indexOf(Buffer.from([0x1d, 0x6b, 0x49]), firstDataEnd);
+  const between = two.bytes.subarray(firstDataEnd, secondGsK);
+  assert.equal(
+    [...between].filter((b) => b === 0x0a).length,
+    2,
+    'own feed plus one separator feed between consecutive barcodes'
+  );
+
+  const one = await buildPrintJob(
+    message('!noheader\n!print-code code128 1111\nabc'),
+    config,
+    { printHeader: false }
+  );
+  const gsK = one.bytes.indexOf(Buffer.from([0x1d, 0x6b, 0x49]));
+  const dataEnd = gsK + 4 + one.bytes[gsK + 3];
+  const textAt = one.bytes.indexOf(Buffer.from('abc', 'ascii'));
+  const beforeText = one.bytes.subarray(dataEnd, textAt);
+  assert.equal(
+    [...beforeText].filter((b) => b === 0x0a).length,
+    1,
+    'only the barcode own feed before following text'
+  );
+});
+
 test('preview follows production for symbol-only and empty documents', async () => {
   const symbolOnly = await buildPreviewText(message('!preview\n!print-code code128 1234'), config);
   assert.equal(symbolOnly, '[バーコード]');
