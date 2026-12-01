@@ -118,6 +118,33 @@ test('the same increment token is substituted consistently in text, barcodes, an
   assert.match(preview, /26-1129-0001/);
 });
 
+test('symbol commands print at the position they appear in the document', async () => {
+  const content = [
+    '!noheader',
+    '前の行',
+    '!print-code code128 310302215270',
+    '310-3022-15270',
+    '後の行'
+  ].join('\n');
+  const job = await buildPrintJob(message(content), config, { printHeader: false });
+  const barcodeAt = job.bytes.indexOf(Buffer.from([0x1d, 0x6b, 0x49]));
+  const beforeAt = job.bytes.indexOf(iconv.encode('前の行', 'cp932'));
+  const numberAt = job.bytes.indexOf(iconv.encode('310-3022-15270', 'cp932'));
+  const afterAt = job.bytes.indexOf(iconv.encode('後の行', 'cp932'));
+  assert.notEqual(barcodeAt, -1);
+  assert.ok(beforeAt < barcodeAt, 'barcode must come after the preceding line');
+  assert.ok(barcodeAt < numberAt, 'barcode must come before the following line');
+  assert.ok(numberAt < afterAt);
+
+  const preview = await buildPreviewText(message(`!preview\n${content}`), config);
+  const previewLines = preview.split('\n');
+  const previewBarcodeAt = previewLines.findIndex((line) => line.includes('[バーコード]'));
+  const previewBeforeAt = previewLines.findIndex((line) => line.includes('前の行'));
+  const previewNumberAt = previewLines.findIndex((line) => line.includes('310-3022-15270'));
+  assert.ok(previewBeforeAt < previewBarcodeAt, 'preview barcode must come after the preceding line');
+  assert.ok(previewBarcodeAt < previewNumberAt, 'preview barcode must come before the following line');
+});
+
 test('QR URL ending in a query assignment consumes following lines as QR data', () => {
   const commands = extractSymbolMessageCommands([
     '!qr https://twitter.com/intent/tweet?text=',
