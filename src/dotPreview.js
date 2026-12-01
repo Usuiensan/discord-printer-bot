@@ -1,21 +1,19 @@
 import sharp from 'sharp';
 import bwipjs from 'bwip-js';
 import {
-  DOT_FONT_HEIGHT,
+  DOT_FONT_SETS,
   boldDotGlyph,
   getDotGlyph,
-  isFullWidthDotChar,
   warmDotGlyphs
 } from './dotFont.js';
 
 // Dot-accurate preview: the canvas is exactly the printer's dot grid
 // (width = printWidthDots, 1 pixel = 1 print dot). Text is drawn with
-// the 16x16 / 8x16 dot font, barcodes and QR codes are generated at the
-// module sizes the printer was told to use, and raster images are the
-// actual bitmap bytes from the print stream.
-
-// Line pitch is exactly the font height: the printer feeds with a
-// 0-dot line gap, so lines stack with no space between them.
+// bitmap fonts matching the TM-T70II built-in fonts (Font A 24x24 /
+// 12x24, Font B 16x16 / 8x16), the line pitch follows the ESC 3 line
+// spacing from the print stream, barcodes and QR codes are generated
+// at the module sizes the printer was told to use, and raster images
+// are the actual bitmap bytes from the print stream.
 const MAX_HEIGHT_DOTS = 30000;
 
 const BARCODE_BCID = {
@@ -145,24 +143,7 @@ async function prepareBlockImage(block, config) {
 
 export async function renderDotPreviewPng(lines, config = {}) {
   const width = config.printWidthDots ?? 384;
-  const fontFamily = config.textImageFontFamily ?? 'Noto Sans Mono CJK JP';
-  const normalColumns = width >= 512 ? 48 : 32;
-  const smallColumns = width >= 512 ? 56 : 42;
-
-  // Warm the glyph cache for every character that will be drawn.
-  const chars = [];
-  const collectText = (text) => {
-    for (const char of text ?? '') chars.push(char);
-  };
-  for (const line of lines) {
-    collectText(line.text);
-    for (const segment of line.segments ?? []) collectText(segment.text);
-    if (line.block?.kind === 'barcode' && line.block.hri !== 'none') {
-      collectText(decodeBarcodeText(line.block));
-    }
-    if (line.block?.kind === 'symbol') collectText(line.text);
-  }
-  await warmDotGlyphs(chars, fontFamily);
+  await warmDotGlyphs();
 
   // Prepare block images up front so the total height is known.
   const prepared = new Map();
@@ -170,7 +151,10 @@ export async function renderDotPreviewPng(lines, config = {}) {
     if (line.block) prepared.set(index, await prepareBlockImage(line.block, config));
   }
 
-  const pitchFor = (line) => DOT_FONT_HEIGHT * Math.max(1, line.sizeY ?? 1);
+  // The line pitch is the ESC 3 line spacing carried on each line
+  // (the bot sets 24 dots, exactly Font A's height), scaled by the
+  // line's vertical size multiplier.
+  const pitchFor = (line) => (line.lineSpacingDots ?? 24) * Math.max(1, line.sizeY ?? 1);
   const blockHeightFor = (line, index) => {
     const block = line.block;
     const image = prepared.get(index);
@@ -181,7 +165,7 @@ export async function renderDotPreviewPng(lines, config = {}) {
     let height = image.height;
     if (block.kind === 'barcode' && block.hri !== 'none') {
       const hriLines = (block.hri === 'both' ? 2 : 1);
-      height += hriLines * DOT_FONT_HEIGHT;
+      height += hriLines * DOT_FONT_SETS.a.height;
     }
     return height;
   };
@@ -197,9 +181,7 @@ export async function renderDotPreviewPng(lines, config = {}) {
     if (x >= 0 && x < width && y >= 0 && y < totalHeight) pixels[y * width + x] = 0;
   };
 
-  const drawGlyphAt = async (char, style, dx, dy, sizeX, sizeY) => {
-    let glyph = await getDotGlyph(char, fontFamily);
-    if (style?.bold) glyph = boldDotGlyph(glyph);
+  const drawGlyph = (glyph, dx, dy, sizeX, sizeY) => {
     for (let gy = 0; gy < glyph.height; gy += 1) {
       const bits = glyph.rows[gy];
       if (!bits) continue;
@@ -213,67 +195,65 @@ export async function renderDotPreviewPng(lines, config = {}) {
         }
       }
     }
-    return glyph;
   };
 
-  // Draws one run of text starting at a column position; returns the
-  // number of columns consumed.
-  const drawTextRun = async (text, charStyles, startColumn, bandY, line) => {
-    const columns = line.small ? smallColumns : normalColumns;
-    const cellDots = width / columns;
+  // Lays out one run of text: resolves every character's glyph in the
+  // line's font (Font B when small, Font A otherwise) and measures the
+  // total advance in dots.
+  const layoutText = async (text, charStyles, line) => {
+    const sizeX = Math.max(1, line.sizeX ?? 1);
+    const items = [];
+    let widthDots = 0;
+    for (const [index, char] of [...(text ?? '')].entries()) {
+      const style = charStyles?.[index] ?? {};
+      let glyph = await getDotGlyph(char, line.small ?? false);
+      if (style.bold || (line.bold && charStyles == null)) glyph = boldDotGlyph(glyph);
+      items.push({ char, glyph, style });
+      widthDots += glyph.advance * sizeX;
+    }
+    return { items, widthDots };
+  };
+
+  // Draws a laid-out run with its left edge at startDots. Glyphs are
+  // bottom-aligned in the pitch band, which matches the shared
+  // baseline of the printer fonts (both have a 2-dot descent).
+  const drawLayout = ({ items }, startDots, bandY, line) => {
     const sizeX = Math.max(1, line.sizeX ?? 1);
     const sizeY = Math.max(1, line.sizeY ?? 1);
     const pitch = pitchFor(line);
-    const glyphTop = bandY + Math.floor((pitch - DOT_FONT_HEIGHT * sizeY) / 2);
-    let columnCursor = startColumn;
-    for (const [index, char] of [...text].entries()) {
-      const style = charStyles?.[index] ?? {};
-      const charColumns = (isFullWidthDotChar(char) ? 2 : 1) * sizeX;
+    let cursor = startDots;
+    for (const { char, glyph, style } of items) {
+      const advanceDots = glyph.advance * sizeX;
       if (char !== ' ' && char !== '　') {
-        const glyph = await getDotGlyph(char, fontFamily);
-        const cellWidthDots = charColumns * cellDots;
-        const dx = Math.round(columnCursor * cellDots + (cellWidthDots - glyph.width * sizeX) / 2);
-        await drawGlyphAt(char, style, dx, glyphTop, sizeX, sizeY);
+        const dx = cursor + Math.round((advanceDots - glyph.width * sizeX) / 2);
+        const dy = bandY + pitch - glyph.height * sizeY;
+        drawGlyph(glyph, dx, dy, sizeX, sizeY);
       }
       if (style.underline) {
-        const underlineY = glyphTop + DOT_FONT_HEIGHT * sizeY - 1;
-        const from = Math.round(columnCursor * cellDots);
-        const to = Math.round((columnCursor + charColumns) * cellDots);
-        for (let x = from; x < to; x += 1) setDot(x, underlineY);
+        const underlineY = bandY + pitch - 2;
+        for (let x = cursor; x < cursor + advanceDots; x += 1) setDot(x, underlineY);
       }
-      columnCursor += charColumns;
+      cursor += advanceDots;
     }
-    return columnCursor - startColumn;
+    return cursor;
   };
 
-  const textColumnsOf = (text, line) => {
-    const sizeX = Math.max(1, line.sizeX ?? 1);
-    let total = 0;
-    for (const char of text) total += (isFullWidthDotChar(char) ? 2 : 1) * sizeX;
-    return total;
-  };
-
-  const alignedStart = (line, textWidthColumns) => {
-    const columns = line.small ? smallColumns : normalColumns;
-    if (line.align === 'center') return Math.max(0, (columns - textWidthColumns) / 2);
-    if (line.align === 'right') return Math.max(0, columns - textWidthColumns);
+  const alignedStart = (line, widthDots) => {
+    if (line.align === 'center') return Math.max(0, Math.round((width - widthDots) / 2));
+    if (line.align === 'right') return Math.max(0, width - widthDots);
     return 0;
   };
 
-  const drawHriText = async (text, bandY, sizeX = 1) => {
-    // HRI characters print centered under (or over) the barcode.
-    let totalDots = 0;
-    const glyphs = [];
-    for (const char of text) {
-      const glyph = await getDotGlyph(char, fontFamily);
-      glyphs.push(glyph);
-      totalDots += glyph.width * sizeX + sizeX;
-    }
-    let x = Math.max(0, Math.round((width - totalDots) / 2));
-    for (const glyph of glyphs) {
-      await drawGlyphAt(glyph.char, null, x, bandY, sizeX, 1);
-      x += glyph.width * sizeX + sizeX;
-    }
+  const drawHriText = async (text, bandY) => {
+    // HRI characters print in Font A, centered under (or over) the
+    // barcode.
+    const layout = await layoutText(text, null, { small: false, sizeX: 1, sizeY: 1 });
+    drawLayout(layout, alignedStart({ align: 'center' }, layout.widthDots), bandY, {
+      small: false,
+      sizeX: 1,
+      sizeY: 1,
+      lineSpacingDots: DOT_FONT_SETS.a.height
+    });
   };
 
   const blitGray = (image, dx, dy) => {
@@ -322,38 +302,44 @@ export async function renderDotPreviewPng(lines, config = {}) {
       }
       if (!image) {
         // Unrenderable symbol: fall back to its label in dot text.
-        const labelColumns = textColumnsOf(line.text, line);
-        await drawTextRun(line.text, null, alignedStart(line, labelColumns), y, line);
+        const layout = await layoutText(line.text, null, line);
+        drawLayout(layout, alignedStart(line, layout.widthDots), y, line);
         y += pitchFor(line);
         continue;
       }
       if (block.kind === 'barcode' && (block.hri === 'above' || block.hri === 'both')) {
         await drawHriText(image.hriText ?? '', y);
-        y += DOT_FONT_HEIGHT;
+        y += DOT_FONT_SETS.a.height;
       }
       blitGray(image, alignedX(line.align, image.width), y);
       y += image.height;
       if (block.kind === 'barcode' && (block.hri === 'below' || block.hri === 'both')) {
         await drawHriText(image.hriText ?? '', y);
-        y += DOT_FONT_HEIGHT;
+        y += DOT_FONT_SETS.a.height;
       }
       continue;
     }
 
     if (line.segments?.length) {
-      for (const segment of line.segments) {
-        const segmentColumns = textColumnsOf(segment.text, line);
-        const start = segment.align === 'right'
-          ? Math.max(0, (line.small ? smallColumns : normalColumns) - segmentColumns)
-          : 0;
-        await drawTextRun(segment.text, segment.charStyles, start, y, line);
+      let flowCursor = 0;
+      for (const [segmentIndex, segment] of line.segments.entries()) {
+        const layout = await layoutText(segment.text, segment.charStyles, line);
+        let start;
+        if (segment.align === 'right') {
+          start = Math.max(0, width - layout.widthDots);
+        } else if (segmentIndex === 0) {
+          start = alignedStart(line, layout.widthDots);
+        } else {
+          start = flowCursor;
+        }
+        flowCursor = drawLayout(layout, start, y, line);
       }
       y += pitchFor(line);
       continue;
     }
 
-    const lineColumns = textColumnsOf(line.text ?? '', line);
-    await drawTextRun(line.text ?? '', line.charStyles, alignedStart(line, lineColumns), y, line);
+    const layout = await layoutText(line.text ?? '', line.charStyles, line);
+    drawLayout(layout, alignedStart(line, layout.widthDots), y, line);
     y += pitchFor(line);
   }
 

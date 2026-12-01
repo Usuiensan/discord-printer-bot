@@ -452,7 +452,8 @@ export function interpretPrintBytes(bytes, config = {}) {
     underline: false,
     small: false,
     sizeX: 1,
-    sizeY: 1
+    sizeY: 1,
+    lineSpacingDots: 30 // ESC/POS default line spacing
   });
   let state = freshState();
   const lines = [];
@@ -487,7 +488,9 @@ export function interpretPrintBytes(bytes, config = {}) {
     };
     pendingXDots = null;
   };
-  const columnsFor = (s) => Math.max(1, Math.floor((s.small ? 42 : 32) / Math.max(1, s.sizeX)));
+  // Column capacity of the TM-T70II at 416 dots: Font A 12-dot cells
+  // give 34 columns, Font B 8-dot cells give 52.
+  const columnsFor = (s) => Math.max(1, Math.floor((s.small ? 52 : 34) / Math.max(1, s.sizeX)));
   const runColumns = (r) => displayColumns(r.text) * Math.max(1, r.sizeX);
 
   const endLine = (always) => {
@@ -527,7 +530,8 @@ export function interpretPrintBytes(bytes, config = {}) {
       underline: false,
       small: first.small,
       sizeX: first.sizeX,
-      sizeY: first.sizeY
+      sizeY: first.sizeY,
+      lineSpacingDots: state.lineSpacingDots
     };
 
     // A run positioned at the right edge (receipt rows) is kept as a
@@ -602,6 +606,15 @@ export function interpretPrintBytes(bytes, config = {}) {
         flushRun();
         state.small = data[i + 2] === 1;
         i += 3;
+      } else if (cmd === 0x33) {
+        // ESC 3: set line spacing in dots. It takes effect at the next
+        // line feed, which is exactly when endLine snapshots the state.
+        state.lineSpacingDots = data[i + 2] ?? 30;
+        i += 3;
+      } else if (cmd === 0x32) {
+        // ESC 2: default line spacing (2-byte command).
+        state.lineSpacingDots = 30;
+        i += 2;
       } else if (cmd === 0x24) {
         flushRun();
         pendingXDots = (data[i + 2] ?? 0) + (data[i + 3] ?? 0) * 256;
@@ -1231,6 +1244,7 @@ function previewLine(text, layoutState = createLayoutState(), overrides = {}) {
     small: overrides.small ?? layoutState.small ?? false,
     sizeX: overrides.sizeX ?? layoutState.sizeX ?? 1,
     sizeY: overrides.sizeY ?? layoutState.sizeY ?? 1,
+    lineSpacingDots: overrides.lineSpacingDots ?? layoutState.lineSpacingDots,
     segments: overrides.segments,
     charStyles: overrides.charStyles,
     block: overrides.block,
