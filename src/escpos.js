@@ -20,6 +20,7 @@ export class EscPosBuilder {
   constructor({ widthDots = 384, rotate180 = false } = {}) {
     this.widthDots = widthDots;
     this.rotate180 = rotate180;
+    this.currentAlign = 'left';
     this.parts = [];
     if (rotate180) {
       this.head = [];
@@ -60,11 +61,13 @@ export class EscPosBuilder {
 
   align(value) {
     const map = { left: 0, center: 1, right: 2 };
+    this.currentAlign = Object.hasOwn(map, value) ? value : 'left';
     this.raw(Buffer.from([ESC, 0x61, map[value] ?? 0]));
     return this;
   }
 
   initialize() {
+    this.currentAlign = 'left';
     this.raw(Buffer.from([ESC, 0x40]));
     this.raw(Buffer.from([ESC, 0x33, 24]));
     this.enableJapaneseMode();
@@ -394,6 +397,7 @@ export class EscPosBuilder {
       throw new Error(`Unsupported 1D barcode type: ${type}`);
     }
 
+    const previousAlign = this.currentAlign;
     this.align('center');
     this.raw(Buffer.from([GS, 0x48, hriMap[hri] ?? hriMap.below]));
     this.raw(Buffer.from([GS, 0x77, Math.min(Math.max(width, 2), 6)]));
@@ -401,7 +405,7 @@ export class EscPosBuilder {
     this.raw(Buffer.from([GS, 0x6b, symbolType, data.length]));
     this.raw(data);
     this.feed(1);
-    this.align('left');
+    this.align(previousAlign);
     return this;
   }
 
@@ -421,6 +425,7 @@ export class EscPosBuilder {
     const pL = storeLength & 0xff;
     const pH = (storeLength >> 8) & 0xff;
 
+    const previousAlign = this.currentAlign;
     this.align('center');
     this.raw(Buffer.from([GS, 0x28, 0x6b, 0x04, 0x00, 0x31, 0x41, 0x32, 0x00]));
     this.raw(Buffer.from([GS, 0x28, 0x6b, 0x03, 0x00, 0x31, 0x43, safeModuleSize]));
@@ -429,7 +434,7 @@ export class EscPosBuilder {
     this.raw(data);
     this.raw(Buffer.from([GS, 0x28, 0x6b, 0x03, 0x00, 0x31, 0x51, 0x30]));
     this.feed(1);
-    this.align('left');
+    this.align(previousAlign);
     return this;
   }
 
@@ -437,6 +442,7 @@ export class EscPosBuilder {
     const data = Buffer.from(value, 'utf8');
     if (data.length === 0 || data.length > 928) return this;
 
+    const previousAlign = this.currentAlign;
     this.align('center');
     this.gsK(48, 67, Buffer.from([Math.min(Math.max(moduleWidth, 2), 8)]));
     this.gsK(48, 68, Buffer.from([Math.min(Math.max(rowHeight, 2), 8)]));
@@ -444,7 +450,7 @@ export class EscPosBuilder {
     this.gsK(48, 80, Buffer.concat([Buffer.from([48]), data]));
     this.gsK(48, 81, Buffer.from([48]));
     this.feed(1);
-    this.align('left');
+    this.align(previousAlign);
     return this;
   }
 
@@ -452,12 +458,13 @@ export class EscPosBuilder {
     const data = Buffer.from(value, 'utf8');
     if (data.length === 0 || data.length > 138) return this;
 
+    const previousAlign = this.currentAlign;
     this.align('center');
     this.gsK(50, 65, Buffer.from([Math.min(Math.max(mode, 2), 6)]));
     this.gsK(50, 80, Buffer.concat([Buffer.from([48]), data]));
     this.gsK(50, 81, Buffer.from([48]));
     this.feed(1);
-    this.align('left');
+    this.align(previousAlign);
     return this;
   }
 
@@ -474,13 +481,14 @@ export class EscPosBuilder {
     }
 
     const maxWidth = Math.min(Math.max(expandedStackedMaxWidth, 2), 384);
+    const previousAlign = this.currentAlign;
     this.align('center');
     this.gsK(51, 67, Buffer.from([Math.min(Math.max(moduleWidth, 2), 8)]));
     this.gsK(51, 71, Buffer.from([maxWidth & 0xff, (maxWidth >> 8) & 0xff]));
     this.gsK(51, 80, Buffer.concat([Buffer.from([48, symbolType]), data]));
     this.gsK(51, 81, Buffer.from([48]));
     this.feed(1);
-    this.align('left');
+    this.align(previousAlign);
     return this;
   }
 
@@ -510,6 +518,7 @@ export class EscPosBuilder {
     const compositeBytes = Buffer.from(compositeData, 'utf8');
     const maxWidth = Math.min(Math.max(expandedStackedMaxWidth, 2), 384);
 
+    const previousAlign = this.currentAlign;
     this.align('center');
     this.gsK(52, 67, Buffer.from([Math.min(Math.max(moduleWidth, 2), 8)]));
     this.gsK(52, 71, Buffer.from([maxWidth & 0xff, (maxWidth >> 8) & 0xff]));
@@ -517,7 +526,7 @@ export class EscPosBuilder {
     this.gsK(52, 80, Buffer.concat([Buffer.from([48, 49, 65]), compositeBytes]));
     this.gsK(52, 81, Buffer.from([48]));
     this.feed(1);
-    this.align('left');
+    this.align(previousAlign);
     return this;
   }
 
@@ -561,11 +570,12 @@ export class EscPosBuilder {
     const yL = info.height & 0xff;
     const yH = (info.height >> 8) & 0xff;
 
+    const previousAlign = this.currentAlign;
     this.align('center');
     this.raw(Buffer.from([GS, 0x76, 0x30, 0x00, xL, xH, yL, yH]));
     this.raw(raster);
     this.feed(1);
-    this.align('left');
+    this.align(previousAlign);
     return this;
   }
 
