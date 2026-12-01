@@ -6,6 +6,7 @@ import { EscPosBuilder, normalizePrinterTextDetailed } from './escpos.js';
 import { appendReceiptLine, extractReceiptLineMessage, renderReceiptLinePreview } from './receiptLineContent.js';
 import { appendSymbolItems, extractSymbolMessageCommands, formatSymbolPreviewLines, SYMBOL_MARKER_RE, SYMBOL_MARKERS_RE } from './symbolContent.js';
 import { renderVerticallyCenteredRaster } from './rasterText.js';
+import { renderDotPreviewPng } from './dotPreview.js';
 import { wrapUnicodeText } from './textLayout.js';
 
 const CUSTOM_EMOJI_RE = /<a?:([a-zA-Z0-9_]+):(\d+)>/g;
@@ -458,6 +459,11 @@ export function interpretPrintBytes(bytes, config = {}) {
   let runs = [];
   let run = null;
   let pendingXDots = null;
+  let barcodeModuleWidth = 3;
+  let barcodeHeightDots = 96;
+  let barcodeHri = 'below';
+  let qrModuleSize = config.qrModuleSize ?? 6;
+  const storedSymbolData = new Map();
 
   const flushRun = () => {
     if (!run) return;
@@ -551,9 +557,9 @@ export function interpretPrintBytes(bytes, config = {}) {
   };
 
   let absorbNextLf = false;
-  const pushBlockLine = (label) => {
+  const pushBlockLine = (label, block = null) => {
     endLine(false);
-    lines.push(previewLine(label, { ...state, align: 'center', bold: false, underline: false }));
+    lines.push(previewLine(label, { ...state, bold: false, underline: false }, block ? { block } : {}));
     // Symbols and images end with their own feed in the byte stream; that
     // feed is the block's line advance, not a blank document line.
     absorbNextLf = true;
@@ -627,38 +633,82 @@ export function interpretPrintBytes(bytes, config = {}) {
         state.sizeX = (n >> 4) + 1;
         state.sizeY = (n & 0x0f) + 1;
         i += 3;
+      } else if (cmd === 0x48) {
+        barcodeHri = ['none', 'above', 'below', 'both'][data[i + 2] ?? 2] ?? 'below';
+        i += 3;
+      } else if (cmd === 0x77) {
+        barcodeModuleWidth = data[i + 2] ?? 3;
+        i += 3;
+      } else if (cmd === 0x68) {
+        barcodeHeightDots = data[i + 2] ?? 96;
+        i += 3;
       } else if (cmd === 0x6b) {
         const m = data[i + 2] ?? 0;
+        let symbolData;
         if (m >= 65) {
-          i += 4 + (data[i + 3] ?? 0);
+          const length = data[i + 3] ?? 0;
+          symbolData = Buffer.from(data.subarray(i + 4, i + 4 + length));
+          i += 4 + length;
         } else {
           let j = i + 3;
           while (j < data.length && data[j] !== 0) j += 1;
+          symbolData = Buffer.from(data.subarray(i + 3, j));
           i = j + 1;
         }
-        pushBlockLine(formatSymbolPreviewLines([{ type: 'barcode' }])[0]);
+        pushBlockLine(formatSymbolPreviewLines([{ type: 'barcode' }])[0], {
+          kind: 'barcode',
+          escposType: m,
+          data: symbolData,
+          moduleWidthDots: barcodeModuleWidth,
+          heightDots: barcodeHeightDots,
+          hri: barcodeHri
+        });
       } else if (cmd === 0x76 && data[i + 2] === 0x30) {
+        const mode = data[i + 3] ?? 0;
         const widthBytes = (data[i + 4] ?? 0) + (data[i + 5] ?? 0) * 256;
         const height = (data[i + 6] ?? 0) + (data[i + 7] ?? 0) * 256;
+        const imageData = Buffer.from(data.subarray(i + 8, i + 8 + widthBytes * height));
         i += 8 + widthBytes * height;
-        pushBlockLine('[画像]');
+        pushBlockLine('[画像]', {
+          kind: 'image',
+          mode,
+          widthDots: widthBytes * 8,
+          heightDots: height,
+          data: imageData
+        });
       } else if (cmd === 0x28) {
         const payloadLength = (data[i + 3] ?? 0) + (data[i + 4] ?? 0) * 256;
         const cn = data[i + 5];
         const fn = data[i + 6];
+        const params = data.subarray(i + 7, i + 5 + payloadLength);
         i += 5 + payloadLength;
-        if (fn === 0x51) {
-          const type = cn === 0x31 ? 'qr'
-            : cn === 0x30 ? 'pdf417'
-            : cn === 0x32 ? 'maxicode'
-            : cn === 0x34 ? 'composite'
-            : 'barcode';
-          pushBlockLine(formatSymbolPreviewLines([{ type }])[0]);
+        if (cn === 0x31 && fn === 0x43) {
+          qrModuleSize = params[0] ?? qrModuleSize;
+        } else if (fn === 0x50) {
+          storedSymbolData.set(cn, Buffer.from(params.subarray(1)));
+        } else if (fn === 0x51) {
+          if (cn === 0x31) {
+            pushBlockLine(formatSymbolPreviewLines([{ type: 'qr' }])[0], {
+              kind: 'qr',
+              data: storedSymbolData.get(cn) ?? Buffer.alloc(0),
+              moduleSize: qrModuleSize
+            });
+          } else if (cn === 0x30) {
+            pushBlockLine(formatSymbolPreviewLines([{ type: 'pdf417' }])[0], {
+              kind: 'pdf417',
+              data: storedSymbolData.get(cn) ?? Buffer.alloc(0)
+            });
+          } else {
+            const type = cn === 0x32 ? 'maxicode'
+              : cn === 0x34 ? 'composite'
+              : 'barcode';
+            pushBlockLine(formatSymbolPreviewLines([{ type }])[0], { kind: 'symbol', label: type });
+          }
         }
       } else if (cmd === 0x56) {
         stopped = true;
       } else {
-        // GS H / GS w / GS h / GS B and any other 3-byte GS command.
+        // GS B and any other 3-byte GS command.
         i += 3;
       }
       continue;
@@ -708,6 +758,15 @@ export async function buildPreviewImage(message, config) {
   }
 
   const lines = await buildPreviewRows(message, config);
+  try {
+    // Dot-accurate preview: 1 pixel = 1 print dot.
+    return await renderDotPreviewPng(lines, config);
+  } catch {
+    return buildSvgPreviewImage(lines, config);
+  }
+}
+
+function buildSvgPreviewImage(lines, config) {
   const padding = 16;
   const baseLineHeight = 24;
   const width = config.printWidthDots ?? 384;
@@ -1174,6 +1233,7 @@ function previewLine(text, layoutState = createLayoutState(), overrides = {}) {
     sizeY: overrides.sizeY ?? layoutState.sizeY ?? 1,
     segments: overrides.segments,
     charStyles: overrides.charStyles,
+    block: overrides.block,
   };
 }
 
