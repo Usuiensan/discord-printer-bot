@@ -3,7 +3,7 @@ import sharp from 'sharp';
 import { existsSync, readFileSync } from 'node:fs';
 import { EscPosBuilder, normalizePrinterTextDetailed } from './escpos.js';
 import { appendReceiptLine, extractReceiptLineMessage, renderReceiptLinePreview } from './receiptLineContent.js';
-import { appendSymbolItems, extractSymbolMessageCommands, formatSymbolPreviewLines } from './symbolContent.js';
+import { appendSymbolItems, extractSymbolMessageCommands, formatSymbolPreviewLines, SYMBOL_MARKER_RE, SYMBOL_MARKERS_RE } from './symbolContent.js';
 import { renderVerticallyCenteredRaster } from './rasterText.js';
 import { wrapUnicodeText } from './textLayout.js';
 
@@ -116,7 +116,7 @@ export async function buildPrintJob(message, config, options = {}) {
 
   const symbolExtraction = extractSymbolMessageCommands(printableMessage.content ?? '', config.messageCommandPrefix);
   const contentMessage = symbolExtraction.commands.length > 0
-    ? { ...printableMessage, content: symbolExtraction.text }
+    ? { ...printableMessage, content: symbolExtraction.markedText }
     : printableMessage;
   const { text, imageItems, urls } = await extractMessageContent(contentMessage, config);
   const unsupportedChars = await collectJobUnsupportedCharacters(contentMessage, text, imageItems, config);
@@ -132,7 +132,8 @@ export async function buildPrintJob(message, config, options = {}) {
     prefix: config.messageCommandPrefix,
     imageItems,
     imageState,
-    textPrintImages
+    textPrintImages,
+    symbolCommands: symbolExtraction.commands
   });
 
   if (config.printUrlQr && urls.length > 0) {
@@ -147,10 +148,6 @@ export async function buildPrintJob(message, config, options = {}) {
   await printImageItems(printer, remainingImageItems(imageItems, imageState), jobConfig, warnings, { textPrintImages });
   await printStickers(printer, message, jobConfig, warnings, textPrintImages);
   await printForwardedSnapshots(printer, message, jobConfig, warnings, textPrintImages);
-
-  if (symbolExtraction.commands.length > 0) {
-    await appendSymbolItems(printer, symbolExtraction.commands, config);
-  }
 
   if (!(await hasPrintableMessageContent(contentMessage, config)) && symbolExtraction.commands.length === 0) {
     printTextLine(printer, '[印刷できる本文がありません]', warnings);
@@ -349,7 +346,7 @@ async function collectJobUnsupportedCharacters(message, primaryText, primaryImag
 }
 
 export function unsupportedPrinterCharacters(text) {
-  const withoutInlineImages = String(text ?? '').replace(INLINE_IMAGE_MARKERS_RE, '');
+  const withoutInlineImages = String(text ?? '').replace(INLINE_IMAGE_MARKERS_RE, '').replace(SYMBOL_MARKERS_RE, '');
   return [...new Set(normalizePrinterTextDetailed(stripDiscordStyleMarkers(withoutInlineImages)).replacements
     .filter((item) => !isEquivalentPrinterReplacement(item))
     .map((item) => item.from))];
@@ -451,14 +448,15 @@ async function buildPreviewRows(message, config) {
 
   const symbolExtraction = extractSymbolMessageCommands(content, config.messageCommandPrefix);
   const contentMessage = symbolExtraction.commands.length > 0
-    ? { ...message, content: symbolExtraction.text }
+    ? { ...message, content: symbolExtraction.markedText }
     : { ...message, content };
   const { text, imageItems, urls } = await extractMessageContent(contentMessage, config);
   const imageState = createInlineImageState();
   const lines = renderTextPreview(text, {
     prefix: config.messageCommandPrefix,
     imageItems,
-    imageState
+    imageState,
+    symbolCommands: symbolExtraction.commands
   });
 
   if (config.printUrlQr && urls.length > 0) {
@@ -476,8 +474,6 @@ async function buildPreviewRows(message, config) {
   for (const sticker of valuesOf(message.stickers)) {
     lines.push(previewLine('[スタンプ画像]'));
   }
-
-  lines.push(...formatSymbolPreviewLines(symbolExtraction.commands).map((line) => previewLine(line)));
 
   return lines.length > 0 ? lines : [previewLine('[印刷できる本文がありません]')];
 }
@@ -537,6 +533,15 @@ async function printTextBlock(printer, text, warnings, options = {}) {
   const layoutState = createLayoutState();
   const rawLines = printableText.trim().split(/\r?\n/);
   for (const rawLine of rawLines) {
+    const symbolMatch = rawLine.trim().match(SYMBOL_MARKER_RE);
+    if (symbolMatch) {
+      await flushRasterBatch(printer, rasterBatch, options.config);
+      const symbolCommand = options.symbolCommands?.[Number.parseInt(symbolMatch[1], 10)];
+      if (symbolCommand) {
+        await appendSymbolItems(printer, [symbolCommand], options.config ?? {});
+      }
+      continue;
+    }
     if (INLINE_IMAGE_MARKER_RE.test(rawLine) || isInlineImageCommandLine(rawLine, options.prefix)) {
       await flushRasterBatch(printer, rasterBatch, options.config);
     }
@@ -642,6 +647,14 @@ function renderTextPreview(text, options = {}) {
 
   for (const rawLine of printableText.trim().split(/\r?\n/)) {
     const previewOptions = { ...options, layoutState };
+    const symbolMatch = rawLine.trim().match(SYMBOL_MARKER_RE);
+    if (symbolMatch) {
+      const symbolCommand = options.symbolCommands?.[Number.parseInt(symbolMatch[1], 10)];
+      if (symbolCommand) {
+        lines.push(previewLine(formatSymbolPreviewLines([symbolCommand])[0], layoutState));
+      }
+      continue;
+    }
     const inlineImageResult = applyPreviewInlineImageMarker(lines, rawLine, previewOptions);
     if (inlineImageResult.applied) continue;
 

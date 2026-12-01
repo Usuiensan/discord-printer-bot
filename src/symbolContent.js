@@ -51,6 +51,13 @@ const ONE_D_TYPES = new Set([
 ]);
 const ROTATED_BARCODE_MAX_LENGTH_DOTS = 2048;
 
+export const SYMBOL_MARKER_RE = /^\u0000SYMBOL(\d+)\u0000$/;
+export const SYMBOL_MARKERS_RE = /\u0000SYMBOL\d+\u0000/g;
+
+export function symbolMarker(index) {
+  return `\u0000SYMBOL${index}\u0000`;
+}
+
 export async function buildSymbolPrintJob(commands, config, options = {}) {
   const items = Array.isArray(commands) ? commands : [commands];
   const printer = new EscPosBuilder({ widthDots: config.printWidthDots, rotate180: config.printRotate180 });
@@ -212,6 +219,7 @@ export function parseSymbolMessageCommands(content, prefix = '!') {
 export function extractSymbolMessageCommands(content, prefix = '!') {
   const commands = [];
   const textLines = [];
+  const markedLines = [];
   const lines = String(content ?? '').split(/\r?\n/);
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index];
@@ -231,15 +239,18 @@ export function extractSymbolMessageCommands(content, prefix = '!') {
           command.data = `${command.data}${continuation.map((value) => `\n${value}`).join('')}`;
         }
       }
+      markedLines.push(symbolMarker(commands.length));
       commands.push(command);
     } else {
       textLines.push(line);
+      markedLines.push(line);
     }
   }
 
   return {
     commands,
-    text: textLines.join('\n')
+    text: textLines.join('\n'),
+    markedText: markedLines.join('\n')
   };
 }
 
