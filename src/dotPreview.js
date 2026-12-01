@@ -14,7 +14,8 @@ import {
 // module sizes the printer was told to use, and raster images are the
 // actual bitmap bytes from the print stream.
 
-const LINE_PITCH_DOTS = 20; // 16-dot glyph + 4-dot gap, scaled by sizeY
+// Line pitch is exactly the font height: the printer feeds with a
+// 0-dot line gap, so lines stack with no space between them.
 const MAX_HEIGHT_DOTS = 30000;
 
 const BARCODE_BCID = {
@@ -169,23 +170,23 @@ export async function renderDotPreviewPng(lines, config = {}) {
     if (line.block) prepared.set(index, await prepareBlockImage(line.block, config));
   }
 
-  const pitchFor = (line) => Math.round(LINE_PITCH_DOTS * Math.max(1, line.sizeY ?? 1));
+  const pitchFor = (line) => DOT_FONT_HEIGHT * Math.max(1, line.sizeY ?? 1);
   const blockHeightFor = (line, index) => {
     const block = line.block;
     const image = prepared.get(index);
     if (block.kind === 'image') {
-      return (image ? image.height * image.scaleY : block.heightDots) + 4;
+      return image ? image.height * image.scaleY : block.heightDots;
     }
     if (!image) return pitchFor(line);
-    let height = image.height + 4;
+    let height = image.height;
     if (block.kind === 'barcode' && block.hri !== 'none') {
       const hriLines = (block.hri === 'both' ? 2 : 1);
-      height += hriLines * (DOT_FONT_HEIGHT + 2);
+      height += hriLines * DOT_FONT_HEIGHT;
     }
     return height;
   };
 
-  let totalHeight = 8;
+  let totalHeight = 0;
   for (const [index, line] of lines.entries()) {
     totalHeight += line.block ? blockHeightFor(line, index) : pitchFor(line);
   }
@@ -305,7 +306,7 @@ export async function renderDotPreviewPng(lines, config = {}) {
     return 0;
   };
 
-  let y = 4;
+  let y = 0;
   for (const [index, line] of lines.entries()) {
     if (line.block) {
       const block = line.block;
@@ -313,7 +314,7 @@ export async function renderDotPreviewPng(lines, config = {}) {
       if (block.kind === 'image') {
         if (image) {
           blitBitmap(image, alignedX(line.align, image.width * image.scaleX), y);
-          y += image.height * image.scaleY + 4;
+          y += image.height * image.scaleY;
         } else {
           y += pitchFor(line);
         }
@@ -328,15 +329,14 @@ export async function renderDotPreviewPng(lines, config = {}) {
       }
       if (block.kind === 'barcode' && (block.hri === 'above' || block.hri === 'both')) {
         await drawHriText(image.hriText ?? '', y);
-        y += DOT_FONT_HEIGHT + 2;
+        y += DOT_FONT_HEIGHT;
       }
       blitGray(image, alignedX(line.align, image.width), y);
       y += image.height;
       if (block.kind === 'barcode' && (block.hri === 'below' || block.hri === 'both')) {
-        await drawHriText(image.hriText ?? '', y + 2);
-        y += DOT_FONT_HEIGHT + 2;
+        await drawHriText(image.hriText ?? '', y);
+        y += DOT_FONT_HEIGHT;
       }
-      y += 4;
       continue;
     }
 
