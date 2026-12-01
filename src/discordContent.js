@@ -434,7 +434,7 @@ function previewRowText(line) {
   if (!line.segments?.length) return [line.text];
   const left = line.segments.find((segment) => segment.align === 'left')?.text ?? '';
   const right = line.segments.find((segment) => segment.align === 'right')?.text ?? '';
-  const baseColumns = line.small ? 42 : 32;
+  const baseColumns = Math.floor((line.printWidthDots ?? 416) / (line.small ? 8 : 12));
   const columns = Math.max(1, Math.floor(baseColumns / Math.max(1, line.sizeX ?? 1)));
   return formatReceiptRow(left, right, columns);
 }
@@ -488,9 +488,9 @@ export function interpretPrintBytes(bytes, config = {}) {
     };
     pendingXDots = null;
   };
-  // Column capacity of the TM-T70II at 416 dots: Font A 12-dot cells
-  // give 34 columns, Font B 8-dot cells give 52.
-  const columnsFor = (s) => Math.max(1, Math.floor((s.small ? 52 : 34) / Math.max(1, s.sizeX)));
+  // Column capacity of the TM-T70II from the printable width: Font A
+  // 12-dot half cells, Font B 8-dot half cells (416 dots -> 34 / 52).
+  const columnsFor = (s) => Math.max(1, Math.floor(Math.floor(widthDots / (s.small ? 8 : 12)) / Math.max(1, s.sizeX)));
   const runColumns = (r) => displayColumns(r.text) * Math.max(1, r.sizeX);
 
   const endLine = (always) => {
@@ -896,7 +896,8 @@ async function printTextBlock(printer, text, warnings, options = {}) {
       textToPrint = matchSmall[1];
     }
 
-    const maxCols = isSmall ? 42 : Math.floor(32 / size);
+    const baseCols = Math.floor((printer.widthDots ?? 416) / (isSmall ? 8 : 12));
+    const maxCols = Math.floor(baseCols / size);
 
     if (size > 1) {
       printer.size(size, size);
@@ -1314,7 +1315,7 @@ function previewTextAdvance(text, line, sizeX) {
 }
 
 function previewCharAdvance(char, line) {
-  const halfWidth = line.small ? ((line.printWidthDots ?? 384) / 42) : 12;
+  const halfWidth = line.small ? 8 : 12;
   return charWidth(char) === 2 ? halfWidth * 2 : halfWidth;
 }
 
@@ -1491,7 +1492,9 @@ export function renderPreviewReceiptRow(body, layoutState) {
 }
 
 function currentLayoutColumns(layoutState) {
-  const baseColumns = layoutState.small ? 42 : 32;
+  // TM-T70II column capacity at the configured 416-dot width:
+  // Font A (12-dot half cells) = 34, Font B (8-dot half cells) = 52.
+  const baseColumns = layoutState.small ? 52 : 34;
   return Math.max(1, Math.floor(baseColumns / Math.max(1, layoutState.sizeX)));
 }
 
@@ -2494,7 +2497,7 @@ function formatDiscordMarkdownForPrint(text) {
     if (heading3) {
       const title = heading3[1].trim();
       result.push(`### ${title}`);
-      result.push('-'.repeat(Math.min(displayColumns(title), 32)));
+      result.push('-'.repeat(Math.min(displayColumns(title), 34)));
       continue;
     }
 
