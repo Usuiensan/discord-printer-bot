@@ -957,7 +957,11 @@ async function printTextBlock(printer, text, warnings, options = {}) {
     }
 
     const baseCols = Math.floor((printer.widthDots ?? 416) / (isSmall ? 8 : 12));
-    const maxCols = Math.floor(baseCols / size);
+    // The wrap width must reflect the !size multiplier too: a line the bot
+    // leaves unwrapped is wrapped by the printer hardware instead, and a
+    // hardware-wrapped continuation inside one segment reads in reverse
+    // order under rotate180.
+    const maxCols = Math.floor(baseCols / (size * Math.max(1, layoutState.sizeX ?? 1)));
 
     if (size > 1) {
       printer.size(size, size);
@@ -1076,7 +1080,8 @@ function applyEscPosTextCommand(printer, line, layoutState = createLayoutState()
       case 'size':
         requireArgs(command, args, 2);
         layoutState.sizeX = clampMultiplier(args[0]);
-        printer.size(layoutState.sizeX, clampMultiplier(args[1]));
+        layoutState.sizeY = clampMultiplier(args[1]);
+        printer.size(layoutState.sizeX, layoutState.sizeY);
         return { applied: true };
       case 'normal':
         layoutState.align = 'left';
@@ -1084,6 +1089,7 @@ function applyEscPosTextCommand(printer, line, layoutState = createLayoutState()
         layoutState.underline = false;
         layoutState.small = false;
         layoutState.sizeX = 1;
+        layoutState.sizeY = 1;
         printer.bold(false).underline(false).invert(false).rotate90(false).upsideDown(false).smallText(false).size(1, 1).align('left');
         return { applied: true };
       case 'reset':
@@ -1092,6 +1098,7 @@ function applyEscPosTextCommand(printer, line, layoutState = createLayoutState()
         layoutState.underline = false;
         layoutState.small = false;
         layoutState.sizeX = 1;
+        layoutState.sizeY = 1;
         printer.initialize();
         return { applied: true };
       case 'linespacing':
@@ -1703,8 +1710,14 @@ function printTextLine(printer, line, warnings) {
 }
 
 function printStyledTextLine(printer, line, warnings, baseStyle = {}) {
+  // A feed advances by the ESC 3 line spacing (fixed at 24 dots), so a
+  // double-height line printed with the default spacing overlaps the next
+  // line. Widen the spacing for the tall line and restore it afterwards.
+  const sizeY = Math.max(1, baseStyle.sizeY ?? 1);
+  if (sizeY > 1) printer.lineSpacing(24 * sizeY);
   printStyledTextInline(printer, line, warnings, baseStyle);
   printer.feed(1);
+  if (sizeY > 1) printer.lineSpacing(24);
 }
 
 function printStyledTextInline(printer, line, warnings, baseStyle = {}) {
