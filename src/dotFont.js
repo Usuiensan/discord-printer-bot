@@ -22,23 +22,20 @@ const FONT_FILES = {
 
 let glyphSetsPromise = null;
 
+// Must mirror charWidth in discordContent.js, the predicate the print
+// layout itself uses: everything except ASCII, the yen sign, Latin
+// Extended (U+00C0-024F) and half-width Katakana occupies the printer's
+// full-width (double-byte) cell. Glyph advances and the missing-glyph
+// box follow this predicate, so characters the bundled fonts carry at
+// a narrower design width (e.g. Efont's Greek and Cyrillic) still
+// advance by the full cell the paper uses.
 export function isFullWidthDotChar(char) {
   const codePoint = char.codePointAt(0);
-  return (
-    codePoint >= 0x1100 &&
-    (codePoint <= 0x115f ||
-      codePoint === 0x2329 ||
-      codePoint === 0x232a ||
-      (codePoint >= 0x2e80 && codePoint <= 0xa4cf && codePoint !== 0x303f) ||
-      (codePoint >= 0xac00 && codePoint <= 0xd7a3) ||
-      (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
-      (codePoint >= 0xfe10 && codePoint <= 0xfe19) ||
-      (codePoint >= 0xfe30 && codePoint <= 0xfe6f) ||
-      (codePoint >= 0xff00 && codePoint <= 0xff60) ||
-      (codePoint >= 0xffe0 && codePoint <= 0xffe6) ||
-      (codePoint >= 0x20000 && codePoint <= 0x2fffd) ||
-      (codePoint >= 0x30000 && codePoint <= 0x3fffd))
-  );
+  if (codePoint <= 0x7f) return false;
+  if (codePoint === 0x00a5) return false;
+  if (codePoint >= 0x00c0 && codePoint <= 0x024f) return false;
+  if (codePoint >= 0xff61 && codePoint <= 0xff9f) return false;
+  return true;
 }
 
 // Parses one BDF file into a Map keyed by the file's own ENCODING
@@ -156,7 +153,11 @@ export async function getDotGlyph(char, small = false) {
   const codePoint = char.codePointAt(0);
   const glyph = (small ? sets.b : sets.a).get(codePoint);
   if (glyph) {
-    return { char, width: glyph.width, height: glyph.height, rows: glyph.rows, advance: glyph.width, full: glyph.width > set.halfWidth };
+    // The advance follows the printer's cell for this character class
+    // (see isFullWidthDotChar), not the design width stored in the
+    // font file; the renderer centers the glyph inside its advance.
+    const advance = isFullWidthDotChar(char) ? set.fullWidth : set.halfWidth;
+    return { char, width: glyph.width, height: glyph.height, rows: glyph.rows, advance, full: isFullWidthDotChar(char) };
   }
   if (!small) {
     // Font A lacks a few glyphs Font B has (e.g. half-width kana);

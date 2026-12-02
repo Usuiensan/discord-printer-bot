@@ -600,7 +600,7 @@ function parseGs1ApplicationIdentifiers(value) {
 // Length rules cover the common GS1 identification, date, measurement,
 // logistics and internal-company AIs. Unknown AIs are rejected because a wrong
 // fixed/variable decision would place FNC1 incorrectly and change the payload.
-function gs1AiRule(ai) {
+export function gs1AiRule(ai) {
   const fixed = new Map([
     ['00', 18], ['01', 14], ['02', 14], ['11', 6], ['12', 6], ['13', 6],
     ['15', 6], ['16', 6], ['17', 6], ['20', 2], ['402', 17],

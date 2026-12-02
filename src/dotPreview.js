@@ -6,6 +6,7 @@ import {
   getDotGlyph,
   warmDotGlyphs
 } from './dotFont.js';
+import { gs1AiRule } from './symbolContent.js';
 
 // Dot-accurate preview: the canvas is exactly the printer's dot grid
 // (width = printWidthDots, 1 pixel = 1 print dot). Text is drawn with
@@ -16,6 +17,9 @@ import {
 // are the actual bitmap bytes from the print stream.
 const MAX_HEIGHT_DOTS = 30000;
 
+// Mirrors bwipBarcodeType in symbolContent.js (the rotated-barcode
+// path). bwip-js has no plain 'codabar' encoder; NW-7 is
+// 'rationalizedCodabar'.
 const BARCODE_BCID = {
   65: 'upca',
   66: 'upce',
@@ -23,16 +27,35 @@ const BARCODE_BCID = {
   68: 'ean8',
   69: 'code39',
   70: 'interleaved2of5',
-  71: 'codabar',
+  71: 'rationalizedCodabar',
   72: 'code93',
-  73: 'code128'
+  73: 'code128',
+  74: 'gs1-128',
+  75: 'databaromni',
+  76: 'databartruncated',
+  77: 'databarlimited',
+  78: 'databarexpanded'
 };
+
+const FNC1 = '\u0001';
 
 export function decodeBarcodeText(block) {
   const data = block.data ?? Buffer.alloc(0);
-  if (block.escposType !== 73) return data.toString('latin1');
+  if (block.escposType === 75 || block.escposType === 76 || block.escposType === 77) {
+    // GS1 DataBar (omnidirectional / truncated / limited) carries a
+    // bare GTIN in the byte stream, but the bwip-js encoders only
+    // accept the parenthesized AI form.
+    const digits = data.toString('latin1');
+    if (/^\d{14}$/.test(digits)) return `(01)${digits}`;
+    if (/^\d{13}$/.test(digits)) return `(01)0${digits}`;
+    return digits;
+  }
+  if (block.escposType !== 73 && block.escposType !== 74 && block.escposType !== 78) {
+    return data.toString('latin1');
+  }
   // CODE128 data in the byte stream is a control stream: {A/{B/{C switch
-  // code sets, and set C carries binary digit-pair codewords.
+  // code sets, and set C carries binary digit-pair codewords. GS1-128
+  // uses the same stream plus {1 (FNC1) as the variable-field separator.
   let out = '';
   let set = 'B';
   let i = 0;
@@ -50,6 +73,11 @@ export function decodeBarcodeText(block) {
         i += 2;
         continue;
       }
+      if (block.escposType !== 73 && c === '1') {
+        out += FNC1;
+        i += 2;
+        continue;
+      }
       if (c === 'S' || (c >= '1' && c <= '4')) {
         i += 2;
         continue;
@@ -62,7 +90,37 @@ export function decodeBarcodeText(block) {
     }
     i += 1;
   }
-  return out;
+  // GS1-128 (74) and GS1 DataBar Expanded (78) share the GS1 element
+  // string format; CODE128 (73) stays a plain payload.
+  return block.escposType === 73 ? out : toGs1ParenthesizedForm(out);
+}
+
+// bwip-js only accepts GS1-128 data in the parenthesized AI form, so
+// rebuild it from the decoded payload: each FNC1-separated segment
+// starts with an application identifier. If a segment's AI cannot be
+// identified, return the plain payload (bwip-js then rejects it and
+// the preview falls back to the symbol label).
+function toGs1ParenthesizedForm(payload) {
+  const segments = payload.split(FNC1).filter((segment) => segment.length > 0);
+  if (segments.length === 0) return payload;
+  const parts = [];
+  for (const segment of segments) {
+    let ai = null;
+    for (const length of [4, 3, 2]) {
+      const candidate = segment.slice(0, length);
+      if (candidate.length < length || !/^\d+$/.test(candidate)) continue;
+      try {
+        gs1AiRule(candidate);
+        ai = candidate;
+        break;
+      } catch {
+        // Not a registered AI at this length; try a shorter one.
+      }
+    }
+    if (ai == null) return payload;
+    parts.push(`(${ai})${segment.slice(ai.length)}`);
+  }
+  return parts.join('');
 }
 
 async function pngToGray(pngBuffer) {
@@ -120,10 +178,20 @@ async function prepareBlockImage(block, config) {
     }
   }
   if (block.kind === 'pdf417') {
+    // bwip-js encodes the text string's char codes as the symbol's
+    // bytes, so decoding the stored payload as latin1 preserves the
+    // exact UTF-8 bytes EscPosBuilder.pdf417 sent to the printer.
     const text = (block.data ?? Buffer.alloc(0)).toString('latin1');
     if (!text) return null;
     try {
-      const png = await bwipjs.toBuffer({ bcid: 'pdf417', text, scale: 2, includetext: false });
+      const png = await bwipjs.toBuffer({
+        bcid: 'pdf417',
+        text,
+        scaleX: block.moduleWidthDots ?? 3,
+        scaleY: block.rowHeightDots ?? 8,
+        eclevel: block.errorCorrection ?? 3,
+        includetext: false
+      });
       return await pngToGray(png);
     } catch {
       return null;
@@ -159,7 +227,8 @@ export async function renderDotPreviewPng(lines, config = {}) {
     const block = line.block;
     const image = prepared.get(index);
     if (block.kind === 'image') {
-      return image ? image.height * image.scaleY : block.heightDots;
+      if (!image) return pitchFor(line);
+      return image.height * image.scaleY + pitchFor(line);
     }
     if (!image) return pitchFor(line);
     let height = image.height;
@@ -167,7 +236,10 @@ export async function renderDotPreviewPng(lines, config = {}) {
       const hriLines = (block.hri === 'both' ? 2 : 1);
       height += hriLines * DOT_FONT_SETS.a.height;
     }
-    return height;
+    // Every block command ends with a feed in the byte stream, which
+    // the interpreter absorbs as the block's own line advance; on
+    // paper that feed still moves the paper by the line spacing.
+    return height + pitchFor(line);
   };
 
   let totalHeight = 0;
@@ -291,32 +363,36 @@ export async function renderDotPreviewPng(lines, config = {}) {
     if (line.block) {
       const block = line.block;
       const image = prepared.get(index);
+      // The band is the symbol itself plus the trailing feed the byte
+      // stream carries after it (see blockHeightFor); the feed portion
+      // stays blank at the bottom of the band.
+      const advance = blockHeightFor(line, index);
       if (block.kind === 'image') {
         if (image) {
           blitBitmap(image, alignedX(line.align, image.width * image.scaleX), y);
-          y += image.height * image.scaleY;
-        } else {
-          y += pitchFor(line);
         }
+        y += advance;
         continue;
       }
       if (!image) {
         // Unrenderable symbol: fall back to its label in dot text.
         const layout = await layoutText(line.text, null, line);
         drawLayout(layout, alignedStart(line, layout.widthDots), y, line);
-        y += pitchFor(line);
+        y += advance;
         continue;
       }
+      let cursor = y;
       if (block.kind === 'barcode' && (block.hri === 'above' || block.hri === 'both')) {
-        await drawHriText(image.hriText ?? '', y);
-        y += DOT_FONT_SETS.a.height;
+        await drawHriText(image.hriText ?? '', cursor);
+        cursor += DOT_FONT_SETS.a.height;
       }
-      blitGray(image, alignedX(line.align, image.width), y);
-      y += image.height;
+      blitGray(image, alignedX(line.align, image.width), cursor);
+      cursor += image.height;
       if (block.kind === 'barcode' && (block.hri === 'below' || block.hri === 'both')) {
-        await drawHriText(image.hriText ?? '', y);
-        y += DOT_FONT_SETS.a.height;
+        await drawHriText(image.hriText ?? '', cursor);
+        cursor += DOT_FONT_SETS.a.height;
       }
+      y += advance;
       continue;
     }
 
