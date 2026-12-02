@@ -567,13 +567,21 @@ export class EscPosBuilder {
 
     const xL = widthBytes & 0xff;
     const xH = (widthBytes >> 8) & 0xff;
-    const yL = info.height & 0xff;
-    const yH = (info.height >> 8) & 0xff;
+
+    // GS v 0 は1コマンドで送れる縦ドット数に上限がある（Epson 仕様で最大4095）。
+    // 上限を超える画像を1コマンドで送ると、はみ出したラスターデータが
+    // コマンドとして解釈されず文字化け印刷になるため、帯状に分割して送る。
+    const MAX_RASTER_BAND_HEIGHT = 1024;
 
     const previousAlign = this.currentAlign;
     this.align('center');
-    this.raw(Buffer.from([GS, 0x76, 0x30, 0x00, xL, xH, yL, yH]));
-    this.raw(raster);
+    for (let yOffset = 0; yOffset < info.height; yOffset += MAX_RASTER_BAND_HEIGHT) {
+      const bandHeight = Math.min(MAX_RASTER_BAND_HEIGHT, info.height - yOffset);
+      const yL = bandHeight & 0xff;
+      const yH = (bandHeight >> 8) & 0xff;
+      this.raw(Buffer.from([GS, 0x76, 0x30, 0x00, xL, xH, yL, yH]));
+      this.raw(raster.subarray(yOffset * widthBytes, (yOffset + bandHeight) * widthBytes));
+    }
     this.feed(1);
     this.align(previousAlign);
     return this;
