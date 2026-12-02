@@ -2013,7 +2013,9 @@ function hasClosingStyleMarker(line, marker, startIndex) {
 
 async function printImageItems(printer, imageItems, config, warnings, options = {}) {
   const maxWidth = Math.min(config.printWidthDots, options.maxWidthDots ?? config.printWidthDots);
-  const printLabel = options.printLabel ?? true;
+  // ラベル（[画像N: ファイル名]）は自動印刷では出さない。!img コマンドが
+  // 明示的に printLabel: true を渡した場合だけ印刷する（!img-notext で抑止）。
+  const printLabel = options.printLabel ?? false;
   for (const item of imageItems) {
     try {
       if (printLabel && item.label) {
