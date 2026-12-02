@@ -59,7 +59,9 @@ test('text preview matches print layout for rows, rules, and blanks', async () =
   const preview = await buildPreviewText(message(`!preview\n${content}`), config);
   const lines = preview.split('\n');
   assert.match(lines[0], /^一般\s+¥1,800$/);
-  assert.equal(lines[1], '-'.repeat(34));
+  // This config is 384 dots wide: 32 Font A columns, so the rule is
+  // 32 dashes (it used to be a hard-coded 34 regardless of width).
+  assert.equal(lines[1], '-'.repeat(32));
   assert.equal(lines[2], '');
   assert.equal(lines[3], '終わり');
 });

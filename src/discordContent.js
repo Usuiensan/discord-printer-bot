@@ -244,7 +244,10 @@ export async function buildNoteRasterImages(noteCommand, config) {
     ? noteCommand.widthDots
     : Math.min(noteCommand.widthDots, printWidth);
   const baseLineHeight = (config.textImageLineHeightDots ?? 30) + (config.textImageLineGapDots ?? 6);
-  const printableText = notePrintableText(noteCommand.text, { preserveStyles: true });
+  const printableText = notePrintableText(noteCommand.text, {
+    preserveStyles: true,
+    headingRuleColumns: Math.floor(printWidth / 12)
+  });
   const layoutState = createLayoutState();
   const wrappedLines = [];
   for (const rawLine of printableText.split(/\r?\n/)) {
@@ -292,7 +295,7 @@ export async function buildNoteRasterImages(noteCommand, config) {
 }
 
 function notePrintableText(value, options = {}) {
-  return formatDiscordMarkdownForPrint(value)
+  return formatDiscordMarkdownForPrint(value, { headingRuleColumns: options.headingRuleColumns })
     .replace(/\u0000HEADING\d+\u0000/g, '')
     .replace(/\u0000SMALL\u0000/g, '')
     .split(/\r?\n/)
@@ -464,6 +467,9 @@ export function interpretPrintBytes(bytes, config = {}) {
   let barcodeHeightDots = 96;
   let barcodeHri = 'below';
   let qrModuleSize = config.qrModuleSize ?? 6;
+  let pdf417ModuleWidth = 3;
+  let pdf417RowHeight = 8;
+  let pdf417ErrorCorrection = 3;
   const storedSymbolData = new Map();
 
   const flushRun = () => {
@@ -570,8 +576,7 @@ export function interpretPrintBytes(bytes, config = {}) {
   };
 
   let i = 0;
-  let stopped = false;
-  while (i < data.length && !stopped) {
+  while (i < data.length) {
     const b = data[i];
     if (b === 0x0a) {
       if (absorbNextLf && runs.length === 0 && !run) {
@@ -606,6 +611,18 @@ export function interpretPrintBytes(bytes, config = {}) {
         flushRun();
         state.small = data[i + 2] === 1;
         i += 3;
+      } else if (cmd === 0x21) {
+        // ESC !: print mode bitfield (see EscPosBuilder.printMode):
+        // Font B 0x01, bold 0x08, double-height 0x10, double-width
+        // 0x20, underline 0x80. The command sets all of them at once.
+        flushRun();
+        const n = data[i + 2] ?? 0;
+        state.small = (n & 0x01) !== 0;
+        state.bold = (n & 0x08) !== 0;
+        state.sizeY = (n & 0x10) !== 0 ? 2 : 1;
+        state.sizeX = (n & 0x20) !== 0 ? 2 : 1;
+        state.underline = (n & 0x80) !== 0;
+        i += 3;
       } else if (cmd === 0x33) {
         // ESC 3: set line spacing in dots. It takes effect at the next
         // line feed, which is exactly when endLine snapshots the state.
@@ -623,8 +640,23 @@ export function interpretPrintBytes(bytes, config = {}) {
         let j = i + 2;
         while (j < data.length && data[j] !== 0 && j - i <= 34) j += 1;
         i = j + 1;
-      } else if (cmd === 0x69) {
-        stopped = true;
+      } else if (cmd === 0x69 || cmd === 0x6d) {
+        // ESC i (partial) / ESC m (partial3): a cut is not the end of
+        // the document. !cut cuts mid-document and printing continues
+        // with the following lines. Both commands are two bytes.
+        endLine(false);
+        i += 2;
+      } else if (cmd === 0x70) {
+        // ESC p: drawer pulse, five bytes.
+        i += 5;
+      } else if (cmd === 0x5c) {
+        // ESC \: relative print position, four bytes.
+        i += 4;
+      } else if (cmd === 0x28) {
+        // ESC (: length-prefixed function commands (e.g. the buzzer).
+        // Layout: ESC ( fn pL pH <pL + pH * 256 payload bytes>.
+        const payloadLength = (data[i + 3] ?? 0) + (data[i + 4] ?? 0) * 256;
+        i += 5 + payloadLength;
       } else if (cmd === undefined) {
         i += 1;
       } else {
@@ -697,6 +729,12 @@ export function interpretPrintBytes(bytes, config = {}) {
         i += 5 + payloadLength;
         if (cn === 0x31 && fn === 0x43) {
           qrModuleSize = params[0] ?? qrModuleSize;
+        } else if (cn === 0x30 && fn === 0x43) {
+          pdf417ModuleWidth = params[0] ?? pdf417ModuleWidth;
+        } else if (cn === 0x30 && fn === 0x44) {
+          pdf417RowHeight = params[0] ?? pdf417RowHeight;
+        } else if (cn === 0x30 && fn === 0x45) {
+          pdf417ErrorCorrection = params[1] ?? pdf417ErrorCorrection;
         } else if (fn === 0x50) {
           storedSymbolData.set(cn, Buffer.from(params.subarray(1)));
         } else if (fn === 0x51) {
@@ -709,7 +747,10 @@ export function interpretPrintBytes(bytes, config = {}) {
           } else if (cn === 0x30) {
             pushBlockLine(formatSymbolPreviewLines([{ type: 'pdf417' }])[0], {
               kind: 'pdf417',
-              data: storedSymbolData.get(cn) ?? Buffer.alloc(0)
+              data: storedSymbolData.get(cn) ?? Buffer.alloc(0),
+              moduleWidthDots: pdf417ModuleWidth,
+              rowHeightDots: pdf417RowHeight,
+              errorCorrection: pdf417ErrorCorrection
             });
           } else {
             const type = cn === 0x32 ? 'maxicode'
@@ -719,7 +760,17 @@ export function interpretPrintBytes(bytes, config = {}) {
           }
         }
       } else if (cmd === 0x56) {
-        stopped = true;
+        // GS V: cut. Function A (m only) totals three bytes, function
+        // B (m = A-G / a-g, followed by n) totals four. A cut does not
+        // end the document.
+        endLine(false);
+        const m = data[i + 2] ?? 0;
+        i += (m >= 65 && m <= 71) || (m >= 97 && m <= 103) ? 4 : 3;
+      } else if (cmd === 0x50 || cmd === 0x57 || cmd === 0x4c || cmd === 0x5c) {
+        // GS P (motion units), GS W (print area width), GS L (left
+        // margin) and GS \ (vertical relative position) each carry two
+        // argument bytes: four bytes in total.
+        i += 4;
       } else {
         // GS B and any other 3-byte GS command.
         i += 3;
@@ -737,6 +788,9 @@ export function interpretPrintBytes(bytes, config = {}) {
   endLine(false);
 
   while (lines.length > 0 && lines.at(-1).text === '' && !lines.at(-1).segments) lines.pop();
+  // Downstream row formatting (previewRowText) needs the width the
+  // bytes were interpreted at, not a hard-coded fallback.
+  for (const line of lines) line.printWidthDots = widthDots;
   return lines;
 }
 
@@ -818,13 +872,15 @@ function buildSvgPreviewImage(lines, config) {
 }
 
 async function printTextBlock(printer, text, warnings, options = {}) {
-  const printableText = formatDiscordMarkdownForPrint(text);
+  const printableText = formatDiscordMarkdownForPrint(text, {
+    headingRuleColumns: Math.floor((printer.widthDots ?? 384) / 12)
+  });
   if (!printableText.trim()) return;
 
   const rasterBatch = { images: [], artifacts: options.textPrintImages ?? [] };
   const blockOptions = { ...options, rasterBatch };
-  const layoutState = createLayoutState();
-  let printedSymbolCount = 0;
+  const layoutState = createLayoutState(options.config ?? {});
+  let previousLineWasSymbol = false;
   const rawLines = printableText.trim().split(/\r?\n/);
   for (const rawLine of rawLines) {
     // Lines inside a >>> quote carry a '> ' prefix added by the markdown
@@ -837,13 +893,17 @@ async function printTextBlock(printer, text, warnings, options = {}) {
       const symbolCommand = options.symbolCommands?.[Number.parseInt(symbolMatch[1], 10)];
       if (symbolCommand) {
         // appendSymbolItems used to add a separating feed between
-        // consecutive symbols; keep that spacing when printing in place.
-        if (printedSymbolCount > 0) printer.feed(1);
-        printedSymbolCount += 1;
+        // consecutive symbols; keep that spacing when printing in
+        // place. The separator belongs only between two symbol lines
+        // that are actually adjacent: any other line in between (text,
+        // images, commands) already separates them on the paper.
+        if (previousLineWasSymbol) printer.feed(1);
+        previousLineWasSymbol = true;
         await appendSymbolItems(printer, [symbolCommand], options.config ?? {});
       }
       continue;
     }
+    previousLineWasSymbol = false;
     if (INLINE_IMAGE_MARKER_RE.test(markerLine) || isInlineImageCommandLine(rawLine, options.prefix)) {
       await flushRasterBatch(printer, rasterBatch, options.config);
     }
@@ -1225,7 +1285,7 @@ function normalizeCommandName(value) {
     .replace(/[-\s]+/g, '_');
 }
 
-function createLayoutState() {
+function createLayoutState(config = {}) {
   return {
     align: 'left',
     bold: false,
@@ -1233,6 +1293,7 @@ function createLayoutState() {
     small: false,
     sizeX: 1,
     sizeY: 1,
+    printWidthDots: config.printWidthDots ?? 384,
   };
 }
 
@@ -1492,9 +1553,10 @@ export function renderPreviewReceiptRow(body, layoutState) {
 }
 
 function currentLayoutColumns(layoutState) {
-  // TM-T70II column capacity at the configured 416-dot width:
-  // Font A (12-dot half cells) = 34, Font B (8-dot half cells) = 52.
-  const baseColumns = layoutState.small ? 52 : 34;
+  // TM-T70II column capacity from the configured printable width:
+  // Font A half cells are 12 dots, Font B half cells are 8 dots
+  // (416 dots -> 34 / 52 columns, 384 dots -> 32 / 48 columns).
+  const baseColumns = Math.floor((layoutState.printWidthDots ?? 384) / (layoutState.small ? 8 : 12));
   return Math.max(1, Math.floor(baseColumns / Math.max(1, layoutState.sizeX)));
 }
 
@@ -2444,7 +2506,11 @@ function inlineImageMarker(key, label) {
   return `\u0000INLINEIMAGE:${key}:${label}\u0000`;
 }
 
-function formatDiscordMarkdownForPrint(text) {
+function formatDiscordMarkdownForPrint(text, options = {}) {
+  // The ### heading underline is capped at the Font A column capacity
+  // of the configured print width (416 dots -> 34, 384 dots -> 32), so
+  // it never wraps on narrower configurations.
+  const headingRuleColumns = options.headingRuleColumns ?? 34;
   const codeBlocks = [];
   let formatted = text.replace(/```([a-zA-Z0-9_-]+)?\n?([\s\S]*?)```/g, (_match, language, code) => {
     const index = codeBlocks.length;
@@ -2497,7 +2563,7 @@ function formatDiscordMarkdownForPrint(text) {
     if (heading3) {
       const title = heading3[1].trim();
       result.push(`### ${title}`);
-      result.push('-'.repeat(Math.min(displayColumns(title), 34)));
+      result.push('-'.repeat(Math.min(displayColumns(title), headingRuleColumns)));
       continue;
     }
 
