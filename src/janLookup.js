@@ -125,6 +125,7 @@ const p3 = code.slice(0, 3);
 const n2 = Number(code.slice(0, 2));
 if (p3 === '278') return { kind: 'ISDN（国際標準同人誌番号）', detail: '同人作品向けの番号です。同人誌DB（isdn.jp）の登録情報で照会します。' };
 if (p3 === '491') return { kind: '雑誌コード', detail: '定期刊行物（雑誌）のコードです（雑誌コード ' + code.slice(3, 8) + '）。号ごとの商品名は通常の商品データベースでは引けません。' };
+if (p3 === '192') return { kind: '書籍コード（2段目）', detail: '書籍JANの2段目のコードです。C分類コードと本体価格が数字の中に入っています（1段目はISBNです）。' };
 if (p3 === '978' || p3 === '979') return { kind: 'ISBN（書籍）', detail: '書籍のコードです。' };
 if (p3 === '977') return { kind: 'ISSN（定期刊行物）', detail: '雑誌・新聞などの定期刊行物のコードです。' };
 if (n2 >= 20 && n2 <= 29) {
@@ -160,6 +161,14 @@ return { jan, checkDigitOk: isValidJanCheckDigit(jan)};
 // In-store (NON-PLU) codes embed a price in digits 9-12. The 20-digit
 // discount-label form appends a separator digit, a 5-digit block whose
 // value is the discount rate (00040 = 40 percent off), and a final digit.
+export function decodeBookCode(jan) {
+const code = String(jan ?? '');
+if (code.length !== 13 || !code.startsWith('192')) return null;
+const price = Number(code.slice(7, 12));
+if (!price) return null;
+return { classification: 'C' + code.slice(3, 7), price };
+}
+
 export function decodeInstoreCode(jan) {
 const code = String(jan ?? '');
 if (code.length === 20) {
@@ -557,7 +566,7 @@ const isdnResult = buildResult(jan, hits, '同人誌DB（ISDN）');
 if (isdnResult && cache) cache[jan] = isdnResult;
 return isdnResult;
 }
-if (jan.length === 20 || classifyJanCode(jan).kind.includes('インストア')) return null;
+if (jan.length === 20 || jan.startsWith('192') || classifyJanCode(jan).kind.includes('インストア')) return null;
 if (jan.startsWith('978') || jan.startsWith('979')) {
 const hits = await fetchOpenBdJan(jan, fetchJsonFn).catch(() => []);
 result = buildResult(jan, hits, 'openBD（書誌情報）');
