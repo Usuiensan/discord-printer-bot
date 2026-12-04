@@ -38,7 +38,7 @@ test('shortens product names to at most 16 full-width characters', () => {
     const short = shortenProductName(name, brand);
     assert.ok(fullWidthLength(short) <= 16, `${short} is ${fullWidthLength(short)} chars`);
   }
-  assert.equal(shortenProductName('ポカリスエット 300ml', '大塚製薬'), 'ポカリスエット　３００ｍｌ');
+  assert.equal(shortenProductName('ポカリスエット 300ml', '大塚製薬'), 'ポカリスエット３００ｍｌ');
 });
 
 test('shortening drops case-sale notation but keeps single capacity', () => {
@@ -54,7 +54,7 @@ test('summarizes prices from single items only when available', () => {
     { name: 'ポカリスエット 500ml×24本', price: 3400 },
     { name: 'ポカリスエット 500ml ケース', price: 3300 }
   ]);
-  assert.deepEqual(summary, { median: 160, min: 150, max: 170, count: 2, singleOnly: true });
+  assert.deepEqual(summary, { median: 160, min: 150, max: 170, count: 2, singleOnly: true, packCount: 1, unitPrice: null });
 });
 
 test('parses Yahoo hits and verifies janCode', () => {
