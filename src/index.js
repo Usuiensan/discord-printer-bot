@@ -34,7 +34,7 @@ import { createPrintBatcher } from './printBatcher.js';
 import { isOwnBotMessage } from './messageFilters.js';
 import { withErrorMention, withSilentFlags } from './discordMessageOptions.js';
 import { acknowledgeSlotInteraction, buildSlotMessage, drawSlot } from './slot.js';
-import { buildJanEmbedData, buildJanLabelBytes, classifyJanCode, expectedCheckDigit, fetchMakerOwner, formatJanReply, isValidJanCheckDigit, loadJanCache, lookupJan, makerCodeOf, parseJanCode, saveJanCache } from './janLookup.js';
+import { buildJanEmbedData, buildJanLabelBytes, classifyJanCode, decodeInstoreCode, expectedCheckDigit, fetchMakerOwner, formatJanReply, isValidJanCheckDigit, loadJanCache, lookupJan, makerCodeOf, parseJanCode, saveJanCache } from './janLookup.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SEQUENCE_STATE_PATH = join(__dirname, '..', 'run', 'print-sequence.json');
@@ -87,6 +87,32 @@ async function ensureJanCache() {
   return janCache;
 }
 
+let janSaveChain = Promise.resolve();
+function saveJanCacheQueued(cache) {
+  janSaveChain = janSaveChain.then(() => saveJanCache(config.janCachePath, cache)).catch(() => {});
+  return janSaveChain;
+}
+const janLookupQueue = [];
+let janLookupActive = 0;
+const JAN_LOOKUP_MAX_CONCURRENT = 3;
+function enqueueJanLookup(job) {
+  janLookupQueue.push(job);
+  void pumpJanLookupQueue();
+}
+async function pumpJanLookupQueue() {
+  if (janLookupActive >= JAN_LOOKUP_MAX_CONCURRENT) return;
+  const job = janLookupQueue.shift();
+  if (!job) return;
+  janLookupActive += 1;
+  try {
+    await job();
+  } catch (error) {
+    console.error('JAN lookup job failed:', error);
+  }
+  janLookupActive -= 1;
+  void pumpJanLookupQueue();
+}
+
 async function handleJanLookupMessage(message) {
   const parsed = parseJanCode(message.content ?? '');
   if (!parsed) return;
@@ -102,6 +128,17 @@ async function handleJanLookupMessage(message) {
     await message.reply(withSilentFlags({ embeds: [embed], allowedMentions: { parse: [] } })).catch(() => {});
     return;
   }
+  await addReaction(message, '🔍');
+  enqueueJanLookup(async () => {
+    await processJanLookup(message, parsed);
+    await addReaction(message, '✅');
+  });
+}
+
+async function processJanLookup(message, parsed) {
+  const replySilent = (content) =>
+    message.reply(withSilentFlags({ content, allowedMentions: { parse: [] } })).catch(() => {});
+  const janInfo = buildJanInfoFields(parsed.jan, { code: makerCodeOf(parsed.jan), owner: '' });
   const cache = await ensureJanCache();
   const wasCached = Boolean(cache[parsed.jan]);
   const result = await lookupJan(parsed.jan, {
@@ -114,7 +151,7 @@ async function handleJanLookupMessage(message) {
     return null;
   });
   if (result && !wasCached) {
-    await saveJanCache(config.janCachePath, cache).catch(() => {});
+    await saveJanCacheQueued(cache);
   }
   const makerInfo = await resolveJanMakerInfo(parsed.jan, result, cache);
   if (!result) {
@@ -1031,12 +1068,18 @@ async function registerCommands(readyClient) {
 
 function buildJanInfoFields(jan, makerInfo = null) {
   const cls = classifyJanCode(jan);
-  const ok = isValidJanCheckDigit(jan);
+  const ok = isValidJanCheckDigit(jan.length === 20 ? jan.slice(0, 13) : jan);
   const fields = [
     { name: 'JAN', value: jan, inline: true },
-    { name: 'チェックデジット', value: ok ? '✓ 一致' : '✗ 不一致（末尾は ' + expectedCheckDigit(jan) + ' が正しい）', inline: true },
+    { name: 'チェックデジット', value: ok ? '✓ 一致' : '✗ 不一致（末尾は ' + expectedCheckDigit(jan.length === 20 ? jan.slice(0, 13) : jan) + ' が正しい）', inline: true },
     { name: 'コード種別', value: cls.kind, inline: true }
   ];
+  const decoded = decodeInstoreCode(jan);
+  if (decoded?.isDiscountLabel) {
+    fields.push({ name: '値引き内容（推定）', value: '元の価格 約' + decoded.basePrice.toLocaleString('ja-JP') + '円 → ' + decoded.discountRate + '%引きで 約' + decoded.finalPrice.toLocaleString('ja-JP') + '円', inline: false });
+  } else if (decoded?.price) {
+    fields.push({ name: '埋め込み価格（推定）', value: '約' + decoded.price.toLocaleString('ja-JP') + '円（おそらく税抜き）', inline: true });
+  }
   if (makerInfo?.code) {
     fields.push({ name: 'メーカーコード', value: makerInfo.code + (makerInfo.owner ? '（持ち主：' + makerInfo.owner + '）' : ''), inline: false });
   }
@@ -1051,6 +1094,7 @@ function gs1LinkButton(jan) {
 }
 
 async function resolveJanMakerInfo(jan, result, cache) {
+  if (jan.length === 20 || classifyJanCode(jan).kind.includes('インストア')) return null;
   const code = makerCodeOf(jan);
   if (!code) return null;
   if (result?.maker && result.maker !== '不明') return { code, owner: result.maker };
