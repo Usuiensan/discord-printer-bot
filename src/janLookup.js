@@ -101,7 +101,8 @@ const code = String(jan ?? '');
 if (code.length === 13) {
 const p3 = code.slice(0, 3);
 const n2 = Number(code.slice(0, 2));
-if (p3 === '491') return { kind: '雑誌コード', detail: '定期刊行物（雑誌）のコードです。商品名は通常の商品データベースでは引けません。' };
+if (p3 === '278') return { kind: 'ISDN（国際標準同人誌番号）', detail: '同人作品向けの番号です。同人誌DB（isdn.jp）の登録情報で照会します。' };
+if (p3 === '491') return { kind: '雑誌コード', detail: '定期刊行物（雑誌）のコードです（雑誌コード ' + code.slice(3, 8) + '）。号ごとの商品名は通常の商品データベースでは引けません。' };
 if (p3 === '978' || p3 === '979') return { kind: 'ISBN（書籍）', detail: '書籍のコードです。' };
 if (p3 === '977') return { kind: 'ISSN（定期刊行物）', detail: '雑誌・新聞などの定期刊行物のコードです。' };
 if (n2 >= 20 && n2 <= 29) {
@@ -225,10 +226,10 @@ unitPrice: packCount >= 24? Math.round(median / packCount): null
 };
 }
 
-export function parseYahooHits(json, jan) {
+export function parseYahooHits(json, jan, strictJanMatch = false) {
 const hits = Array.isArray(json?.hits)? json.hits: [];
 return hits
-.filter((hit) =>!hit.janCode || String(hit.janCode) === jan)
+.filter((hit) => (strictJanMatch ? String(hit.janCode ?? '') === jan : !hit.janCode || String(hit.janCode) === jan))
 .map((hit) => {
 const parents = (Array.isArray(hit.parentBrands)? hit.parentBrands: [])
 .map((entry) => String(entry?.name?? ''))
@@ -293,7 +294,7 @@ url.searchParams.set('appid', appId);
 url.searchParams.set('jan_code', jan);
 url.searchParams.set('results', '30');
 const json = await fetchJsonFn(url.toString());
-return parseYahooHits(json, jan);
+return parseYahooHits(json, jan, jan.startsWith('491'));
 }
 
 export function parseBraveResults(json, jan) {
@@ -451,12 +452,68 @@ url: 'https://' + host + '/product/' + jan
 return [];
 }
 
+async function fetchText(url) {
+const response = await fetch(url, {
+headers: { Accept: 'application/xml, text/xml, */*', 'User-Agent': 'discord-printer-bot-jan/1.0 (personal use)' },
+signal: AbortSignal.timeout(10000)
+});
+if (!response.ok) throw new Error('HTTP ' + response.status + ' for ' + url);
+return response.text();
+}
+
+function xmlTag(xml, tag) {
+const match = String(xml ?? '').match(new RegExp('<' + tag + '>([^<]*)</' + tag + '>'));
+return match ? match[1].trim() : '';
+}
+
+export async function fetchIsdnJan(code, fetchTextFn = fetchText) {
+const xml = await fetchTextFn('https://isdn.jp/xml/' + code).catch(() => '');
+const name = xmlTag(xml, 'product-name');
+if (!name) return [];
+const price = Number.parseInt(xmlTag(xml, 'price'), 10);
+return [{
+name,
+price: Number.isFinite(price) ? price : NaN,
+brand: xmlTag(xml, 'publisher-name'),
+productBrand: '',
+imageUrl: xmlTag(xml, 'sample-image-uri'),
+url: 'https://isdn.jp/' + code
+}];
+}
+
+export async function fetchOpenBdJan(isbn, fetchJsonFn = fetchJson) {
+const json = await fetchJsonFn('https://api.openbd.jp/v1/get?isbn=' + isbn).catch(() => null);
+const item = Array.isArray(json) ? json[0] : null;
+const summary = item?.summary;
+if (!summary?.title) return [];
+const priceRaw = item?.onix?.ProductSupply?.SupplyDetail?.Price?.[0]?.PriceAmount;
+const price = Number.parseInt(String(priceRaw ?? ''), 10);
+return [{
+name: String(summary.title),
+price: Number.isFinite(price) ? price : NaN,
+brand: String(summary.publisher ?? ''),
+productBrand: String(summary.author ?? ''),
+imageUrl: String(summary.cover ?? ''),
+url: ''
+}];
+}
+
 export async function lookupJan(jan, options = {}) {
-const { yahooAppId = '', rakutenAppId = '', braveToken = '', cache = null, fetchJsonFn} = options;
+const { yahooAppId = '', rakutenAppId = '', braveToken = '', cache = null, fetchJsonFn, fetchTextFn } = options;
 if (cache && cache[jan]) return {...cache[jan], fromCache: true};
 
 let result = null;
-if (yahooAppId) {
+if (jan.startsWith('278')) {
+const hits = await fetchIsdnJan(jan, fetchTextFn).catch(() => []);
+const isdnResult = buildResult(jan, hits, '同人誌DB（ISDN）');
+if (isdnResult && cache) cache[jan] = isdnResult;
+return isdnResult;
+}
+if (jan.startsWith('978') || jan.startsWith('979')) {
+const hits = await fetchOpenBdJan(jan, fetchJsonFn).catch(() => []);
+result = buildResult(jan, hits, 'openBD（書誌情報）');
+}
+if (!result && yahooAppId) {
 const hits = await fetchYahooJan(jan, yahooAppId, fetchJsonFn).catch(() => []);
 result = buildResult(jan, hits, 'Yahoo!ショッピング');
 }
