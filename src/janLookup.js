@@ -267,7 +267,7 @@ const range = price.min.toLocaleString('ja-JP') + '〜' + price.max.toLocaleStri
 if (price.singleOnly) {
 lines.push('小売価格：約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' 単品' + price.count + '件の中央値（' + range + '）');
 } else if (price.unitPrice) {
-lines.push('小売価格：約' + price.unitPrice.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.packCount + '本ケース' + price.count + '件の中央値 ' + price.median.toLocaleString('ja-JP') + '円からの単品換算');
+lines.push('小売価格：約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.packCount + '本ケース' + price.count + '件の中央値（1本あたり約' + price.unitPrice.toLocaleString('ja-JP') + '円）');
 } else {
 lines.push('小売価格：約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.count + '件の中央値（' + range + '）');
 }

@@ -44,7 +44,7 @@ test('maker comes from parentBrands, product brand is kept separate', () => {
   assert.equal(hits[0].productBrand, 'ポカリスエット');
 });
 
-test('reply for case-only JAN shows the unit estimate', () => {
+test('reply for case-only JAN shows the case price first, then the unit price', () => {
   const result = buildResult('4987035348702', [
     { name: '大塚製薬 ポカリスエット 300ml ペットボトル 24本 1ケース', price: 3126, brand: '大塚製薬', productBrand: 'ポカリスエット' },
     { name: '大塚製薬 ポカリスエット 300ml×24本', price: 3360, brand: '大塚製薬', productBrand: 'ポカリスエット' },
@@ -52,6 +52,5 @@ test('reply for case-only JAN shows the unit estimate', () => {
   ], 'Yahoo!ショッピング');
   const reply = formatJanReply(result);
   assert.match(reply, /販売・製造：大塚製薬/);
-  assert.match(reply, /単品換算/);
-  assert.match(reply, /約130円/);
+  assert.ok(reply.indexOf('約3,126円') >= 0 && reply.indexOf('約3,126円') < reply.indexOf('1本あたり約130円'));
 });
