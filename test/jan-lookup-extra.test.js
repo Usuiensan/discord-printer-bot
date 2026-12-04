@@ -51,6 +51,6 @@ test('reply for case-only JAN shows the case price first, then the unit price', 
     { name: '大塚製薬 ポカリスエット 300ml 24本', price: 2680, brand: '大塚製薬', productBrand: 'ポカリスエット' }
   ], 'Yahoo!ショッピング');
   const reply = formatJanReply(result);
-  assert.match(reply, /販売・製造：大塚製薬/);
+  assert.match(reply, /ブランド：大塚製薬/);
   assert.ok(reply.indexOf('約3,126円') >= 0 && reply.indexOf('約3,126円') < reply.indexOf('1本あたり約130円'));
 });
