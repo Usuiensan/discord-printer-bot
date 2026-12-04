@@ -57,8 +57,10 @@ return [...String(text?? '')].length;
 
 export function shortenProductName(name, brand = '') {
 let cleaned = String(name?? '').normalize('NFKC');
-if (brand) {
-for (const variant of [String(brand), String(brand).normalize('NFKC')]) {
+const brands = Array.isArray(brand)? brand: [brand];
+for (const entry of brands) {
+if (!entry) continue;
+for (const variant of [String(entry), String(entry).normalize('NFKC')]) {
 if (variant) cleaned = cleaned.split(variant).join(' ');
 }
 }
@@ -66,50 +68,77 @@ cleaned = cleaned
 .replace(/]*】/g, ' ')
 .replace(/\[[^\]]*\]/g, ' ')
 .replace(/（[^）]*×[^）]*）/g, ' ')
-.replace(/\([^)]*×[^)]*\)/g, ' ');
+.replace(/\([^)]*×[^)]*\)/g, ' ')
+.replace(/(公式ショップ|公式|オフィシャル)\s*$/g, ' ');
 for (const phrase of PROMO_PHRASES) {
 cleaned = cleaned.split(phrase).join(' ');
 }
-// Drop a trailing case-sale segment such as " 500ml×24本" or "(24本入)".
 cleaned = cleaned.replace(/\s*\d+(?:\.\d+)?\s*(?:ml|L|g|kg)?\s*[×xX]\s*\d+\s*(?:本|個|袋|缶|箱|枚|パック)?(?:入り?|セット)?\s*$/i, (match) => {
 const capacity = match.match(/\d+(?:\.\d+)?\s*(?:ml|L|g|kg)/i);
-return capacity? ` ${capacity[0]}`: ' ';
+return capacity? ' ' + capacity[0]: ' ';
 });
 cleaned = cleaned.replace(/\s+/g, ' ').trim();
-
-const full = toFullWidth(cleaned.replace(/ /g, ' '));
+const compact = cleaned.replace(/ /g, '');
+const full = toFullWidth(compact);
 if (fullWidthLength(full) <= 16) return full;
-
-const capacityMatch = cleaned.match(CAPACITY_SUFFIX_PATTERN);
+const capacityMatch = compact.match(CAPACITY_SUFFIX_PATTERN);
 const suffix = capacityMatch? toFullWidth(capacityMatch[1].replace(/ /g, '')): '';
 const suffixLen = fullWidthLength(suffix);
-const mainPart = suffix
-? cleaned.slice(0, cleaned.length - capacityMatch[1].length).trim()
-: cleaned;
-const mainFull = toFullWidth(mainPart.replace(/ /g, ' '));
+const mainPart = suffix? compact.slice(0, compact.length - capacityMatch[1].length): compact;
+const mainFull = toFullWidth(mainPart);
 const budget = Math.max(0, 16 - suffixLen);
-const truncated = [...mainFull].slice(0, budget).join('').replace(/[　・、,，]$/u, '');
-return [...`${truncated}${suffix}`].slice(0, 16).join('');
+const truncated = [...mainFull].slice(0, budget).join('').replace(/[・、,，]$/u, '');
+return [...(truncated + suffix)].slice(0, 16).join('');
+}
+
+export function extractPackCount(name) {
+const normalized = String(name?? '').normalize('NFKC');
+let max = 1;
+for (const match of normalized.matchAll(/(\d+)\s*(?:本|個|袋|缶|枚|パック|箱|食|錠|粒|包|組)/g)) {
+const count = Number(match[1]);
+if (Number.isFinite(count) && count > max) max = count;
+}
+return max;
 }
 
 export function isCaseSaleName(name) {
-return CASE_SALE_PATTERN.test(String(name?? ''));
+return CASE_SALE_PATTERN.test(String(name?? '')) || extractPackCount(name) >= 6;
+}
+
+function medianOf(values) {
+const sorted = [...values].sort((a, b) => a - b);
+const mid = Math.floor(sorted.length / 2);
+return sorted.length % 2 === 1? sorted[mid]: Math.round((sorted[mid - 1] + sorted[mid]) / 2);
 }
 
 export function summarizePrices(hits) {
 const all = hits.filter((hit) => Number.isFinite(hit.price) && hit.price > 0);
 if (all.length === 0) return null;
 const singles = all.filter((hit) =>!isCaseSaleName(hit.name));
-const pool = singles.length > 0? singles: all;
-const prices = pool.map((hit) => hit.price).sort((a, b) => a - b);
-const mid = Math.floor(prices.length / 2);
-const median = prices.length % 2 === 1? prices[mid]: Math.round((prices[mid - 1] + prices[mid]) / 2);
+if (singles.length >= 2) {
+const prices = singles.map((hit) => hit.price);
+return {
+median: medianOf(prices),
+min: Math.min(...prices),
+max: Math.max(...prices),
+count: singles.length,
+singleOnly: true,
+packCount: 1,
+unitPrice: null
+};
+}
+const prices = all.map((hit) => hit.price);
+const packCounts = all.map((hit) => extractPackCount(hit.name)).sort((a, b) => a - b);
+const packCount = packCounts[Math.floor(packCounts.length / 2)];
+const median = medianOf(prices);
 return {
 median,
-min: prices[0],
-max: prices[prices.length - 1],
-count: pool.length,
-singleOnly: singles.length > 0
+min: Math.min(...prices),
+max: Math.max(...prices),
+count: all.length,
+singleOnly: false,
+packCount,
+unitPrice: packCount >= 24? Math.round(median / packCount): null
 };
 }
 
@@ -117,11 +146,18 @@ export function parseYahooHits(json, jan) {
 const hits = Array.isArray(json?.hits)? json.hits: [];
 return hits
 .filter((hit) =>!hit.janCode || String(hit.janCode) === jan)
-.map((hit) => ({
+.map((hit) => {
+const parents = (Array.isArray(hit.parentBrands)? hit.parentBrands: [])
+.map((entry) => String(entry?.name?? ''))
+.filter((name) => name && name!== 'ブランド');
+const maker = parents.length > 0? parents[parents.length - 1]: String(hit.brand?.name?? '');
+return {
 name: String(hit.name?? ''),
 price: Number(hit.price),
-brand: String(hit.brand?.name?? hit.parentBrands?.[0]?.name?? '')
-}))
+brand: maker,
+productBrand: String(hit.brand?.name?? '')
+};
+})
 .filter((hit) => hit.name);
 }
 
@@ -133,7 +169,8 @@ return items
 .map((item) => ({
 name: String(item.itemName?? ''),
 price: Number(item.itemPrice),
-brand: ''
+brand: '',
+productBrand: ''
 }))
 .filter((hit) => hit.name);
 }
@@ -166,6 +203,7 @@ export function buildResult(jan, hits, source) {
 if (!hits || hits.length === 0) return null;
 const price = summarizePrices(hits);
 const brand = hits.find((hit) => hit.brand)?.brand?? '';
+const productBrand = hits.find((hit) => hit.productBrand)?.productBrand?? '';
 const representative = [...hits].sort((a, b) => {
 const aCase = isCaseSaleName(a.name)? 1: 0;
 const bCase = isCaseSaleName(b.name)? 1: 0;
@@ -175,7 +213,7 @@ return a.name.length - b.name.length;
 return {
 jan,
 name: representative.name,
-shortName: shortenProductName(representative.name, brand),
+shortName: shortenProductName(representative.name, [brand]),
 maker: brand || '不明',
 price,
 source,
@@ -223,10 +261,16 @@ const lines = [
 `販売・製造：${result.maker}`
 ];
 if (result.price) {
-lines.push(
-`小売価格：約${result.price.median.toLocaleString('ja-JP')}円（税込・参考）` +
-` ${result.source} 単品${result.price.count}件の中央値（${result.price.min.toLocaleString('ja-JP')}〜${result.price.max.toLocaleString('ja-JP')}円）`
-);
+
+const price = result.price;
+const range = price.min.toLocaleString('ja-JP') + '〜' + price.max.toLocaleString('ja-JP') + '円';
+if (price.singleOnly) {
+lines.push('小売価格：約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' 単品' + price.count + '件の中央値（' + range + '）');
+} else if (price.unitPrice) {
+lines.push('小売価格：約' + price.unitPrice.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.packCount + '本ケース' + price.count + '件の中央値 ' + price.median.toLocaleString('ja-JP') + '円からの単品換算');
+} else {
+lines.push('小売価格：約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.count + '件の中央値（' + range + '）');
+}
 } else {
 lines.push('小売価格：不明（価格情報なし）');
 }
