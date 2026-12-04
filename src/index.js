@@ -137,6 +137,7 @@ async function handleJanLookupMessage(message) {
         .setEmoji('🏷️')
         .setStyle(ButtonStyle.Primary)
     );
+    if (makerInfo?.code && !makerInfo.owner) row.addComponents(gs1LinkButton(parsed.jan));
     await message.reply(withSilentFlags({ embeds: [embed], components: [row], allowedMentions: { parse: [] } })).catch(() => {});
     return;
   }
@@ -156,6 +157,7 @@ async function handleJanLookupMessage(message) {
       .setEmoji('🏷️')
       .setStyle(ButtonStyle.Primary)
   );
+  if (makerInfo?.code && !makerInfo.owner) row.addComponents(gs1LinkButton(result.jan));
   await message
     .reply(withSilentFlags({ embeds: [embed], components: [row], allowedMentions: { parse: [] } }))
     .catch(async () => {
@@ -1043,6 +1045,13 @@ function buildJanInfoFields(jan, makerInfo = null) {
     fields.push({ name: 'メーカーコード', value: makerInfo.code + (makerInfo.owner ? '（持ち主：' + makerInfo.owner + '）' : ''), inline: false });
   }
   return { cls, fields };
+}
+
+function gs1LinkButton(jan) {
+  return new ButtonBuilder()
+    .setLabel('GS1でメーカー確認')
+    .setStyle(ButtonStyle.Link)
+    .setURL('https://www.gs1.org/services/verified-by-gs1?gtin=' + jan);
 }
 
 async function resolveJanMakerInfo(jan, result, cache) {
