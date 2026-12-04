@@ -33,6 +33,7 @@ import { createPrintBatcher } from './printBatcher.js';
 import { isOwnBotMessage } from './messageFilters.js';
 import { withErrorMention, withSilentFlags } from './discordMessageOptions.js';
 import { acknowledgeSlotInteraction, buildSlotMessage, drawSlot } from './slot.js';
+import { formatJanReply, loadJanCache, lookupJan, parseJanCode, saveJanCache } from './janLookup.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SEQUENCE_STATE_PATH = join(__dirname, '..', 'run', 'print-sequence.json');
@@ -75,6 +76,48 @@ const aiChatQueues = new Map();
 const activeAiJobs = new Map();
 const aiDeepRetryContexts = new Map();
 const watchedChannelIds = new Set(config.channelIds ?? [config.channelId]);
+const janLookupChannelIds = new Set(config.janLookupChannelIds ?? []);
+let janCache = null;
+
+async function ensureJanCache() {
+  if (!janCache) {
+    janCache = await loadJanCache(config.janCachePath);
+  }
+  return janCache;
+}
+
+async function handleJanLookupMessage(message) {
+  const parsed = parseJanCode(message.content ?? '');
+  if (!parsed) return;
+  const replySilent = (content) =>
+    message.reply(withSilentFlags({ content, allowedMentions: { parse: [] } })).catch(() => {});
+  if (!parsed.checkDigitOk) {
+    await replySilent(`JAN ${parsed.jan}：チェックデジットが合いません。数字を確認してください。`);
+    return;
+  }
+  if (!config.yahooAppId && !config.rakutenAppId) {
+    await replySilent('JAN検索APIが未設定です（YAHOO_APP_ID / RAKUTEN_APP_ID）。');
+    return;
+  }
+  const cache = await ensureJanCache();
+  const wasCached = Boolean(cache[parsed.jan]);
+  const result = await lookupJan(parsed.jan, {
+    yahooAppId: config.yahooAppId,
+    rakutenAppId: config.rakutenAppId,
+    cache
+  }).catch((error) => {
+    console.error(`JAN lookup failed for ${parsed.jan}:`, error);
+    return null;
+  });
+  if (result && !wasCached) {
+    await saveJanCache(config.janCachePath, cache).catch(() => {});
+  }
+  await replySilent(
+    result
+      ? formatJanReply(result)
+      : `JAN ${parsed.jan}：商品が見つかりませんでした。`
+  );
+}
 const printBatcher = createPrintBatcher({
   quietMs: config.printMergeQuietMs,
   maxMs: config.printMergeMaxMs,
@@ -515,6 +558,10 @@ async function startEmbeddedPrintServer() {
 client.on(Events.MessageCreate, async (message) => {
   if (isOwnBotMessage(message)) {
     console.log(`Ignored own bot message ${message.id} from ${message.author.tag}`);
+    return;
+  }
+  if (janLookupChannelIds.has(message.channelId)) {
+    await handleJanLookupMessage(message);
     return;
   }
   if (!isWatchedChannelMessage(message)) {
