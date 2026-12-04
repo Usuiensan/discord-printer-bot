@@ -4,6 +4,7 @@ import {
   ButtonBuilder,
   ButtonStyle,
   Client,
+  EmbedBuilder,
   Events,
   GatewayIntentBits,
   MessageFlags,
@@ -33,7 +34,7 @@ import { createPrintBatcher } from './printBatcher.js';
 import { isOwnBotMessage } from './messageFilters.js';
 import { withErrorMention, withSilentFlags } from './discordMessageOptions.js';
 import { acknowledgeSlotInteraction, buildSlotMessage, drawSlot } from './slot.js';
-import { formatJanReply, loadJanCache, lookupJan, parseJanCode, saveJanCache } from './janLookup.js';
+import { buildJanEmbedData, buildJanLabelBytes, formatJanReply, loadJanCache, lookupJan, parseJanCode, saveJanCache } from './janLookup.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SEQUENCE_STATE_PATH = join(__dirname, '..', 'run', 'print-sequence.json');
@@ -112,11 +113,31 @@ async function handleJanLookupMessage(message) {
   if (result && !wasCached) {
     await saveJanCache(config.janCachePath, cache).catch(() => {});
   }
-  await replySilent(
-    result
-      ? formatJanReply(result)
-      : `JAN ${parsed.jan}：商品が見つかりませんでした。`
+  if (!result) {
+    await replySilent('JAN ' + parsed.jan + '：商品が見つかりませんでした。');
+    return;
+  }
+  const data = buildJanEmbedData(result);
+  const embed = new EmbedBuilder()
+    .setTitle(data.title)
+    .setColor(0x2b6cb0)
+    .addFields(data.fields)
+    .setFooter({ text: data.footer });
+  if (data.description) embed.setDescription(data.description);
+  if (data.imageUrl) embed.setImage(data.imageUrl);
+  if (data.url) embed.setURL(data.url);
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('jan:print:' + result.jan)
+      .setLabel('バーコード印刷')
+      .setEmoji('🏷️')
+      .setStyle(ButtonStyle.Primary)
   );
+  await message
+    .reply(withSilentFlags({ embeds: [embed], components: [row], allowedMentions: { parse: [] } }))
+    .catch(async () => {
+      await replySilent(formatJanReply(result));
+    });
 }
 const printBatcher = createPrintBatcher({
   quietMs: config.printMergeQuietMs,
@@ -634,6 +655,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
     return;
   }
+  if (interaction.isButton() && interaction.customId.startsWith('jan:print:')) {
+    await handleJanPrintButton(interaction);
+    return;
+  }
   if (!interaction.isButton() || !interaction.customId.startsWith('ai:')) return;
   const [, action, messageId] = interaction.customId.split(':');
   const activeJob = activeAiJobs.get(messageId);
@@ -980,6 +1005,48 @@ async function registerCommands(readyClient) {
     }
   } catch (error) {
     console.error('Failed to register slash commands:', error);
+  }
+}
+
+async function handleJanPrintButton(interaction) {
+  const jan = interaction.customId.slice('jan:print:'.length);
+  const flags = MessageFlags.Ephemeral | MessageFlags.SuppressNotifications;
+  const reference = await interaction.message.fetchReference().catch(() => null);
+  if (reference && reference.author.id !== interaction.user.id) {
+    await interaction.reply({ content: 'このボタンは投稿者だけが操作できます。', flags });
+    return;
+  }
+  // NOTE: deferred replies drop the SuppressNotifications flag
+  // (see test/silent-messages.test.js), so ack first, then edit the reply.
+  await interaction.reply({ content: '印刷しています…', flags });
+  try {
+    const cache = await ensureJanCache();
+    let result = cache[jan] ?? null;
+    if (!result) {
+      result = await lookupJan(jan, {
+        yahooAppId: config.yahooAppId,
+        rakutenAppId: config.rakutenAppId,
+        cache
+      });
+      if (result) await saveJanCache(config.janCachePath, cache).catch(() => {});
+    }
+    if (!result) {
+      await interaction.editReply({ content: 'JAN ' + jan + '：商品情報が見つかりませんでした。' });
+      return;
+    }
+    let imageBuffer = null;
+    if (result.imageUrl) {
+      imageBuffer = await fetch(result.imageUrl, { signal: AbortSignal.timeout(8000) })
+        .then(async (response) => (response.ok ? Buffer.from(await response.arrayBuffer()) : null))
+        .catch(() => null);
+    }
+    const bytes = await buildJanLabelBytes(result, imageBuffer, config.printWidthDots);
+    await sendRawToPrinter(bytes, config.printerName, config);
+    printerMonitorPausedUntil = Date.now() + config.printerMonitorPostPrintPauseMs;
+    await interaction.editReply({ content: '印刷しました：' + result.shortName });
+  } catch (error) {
+    console.error('JAN label print failed:', error);
+    await interaction.editReply({ content: '印刷に失敗しました：' + error.message });
   }
 }
 
