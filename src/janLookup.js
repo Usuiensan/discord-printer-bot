@@ -498,6 +498,22 @@ url: ''
 }];
 }
 
+// ISBN fallback: the National Diet Library (legal deposit coverage).
+export async function fetchNdlIsbnJan(isbn, fetchTextFn = fetchText) {
+const xml = await fetchTextFn('https://ndlsearch.ndl.go.jp/api/opensearch?isbn=' + isbn + '&cnt=1').catch(() => '');
+const titles = [...String(xml).matchAll(/<title>([^<]+)<\/title>/g)].map((m) => m[1]).filter((t) => !t.includes('国立国会図書館'));
+if (titles.length === 0) return [];
+const price = Number.parseInt(xmlTag(xml, 'dcndl:price').replace(/[^0-9]/g, ''), 10);
+return [{
+name: titles[0],
+price: Number.isFinite(price) ? price : NaN,
+brand: xmlTag(xml, 'dc:publisher'),
+productBrand: '',
+imageUrl: '',
+url: ''
+}];
+}
+
 export async function lookupJan(jan, options = {}) {
 const { yahooAppId = '', rakutenAppId = '', braveToken = '', cache = null, fetchJsonFn, fetchTextFn } = options;
 if (cache && cache[jan]) return {...cache[jan], fromCache: true};
@@ -512,6 +528,10 @@ return isdnResult;
 if (jan.startsWith('978') || jan.startsWith('979')) {
 const hits = await fetchOpenBdJan(jan, fetchJsonFn).catch(() => []);
 result = buildResult(jan, hits, 'openBD（書誌情報）');
+if (!result) {
+const ndlHits = await fetchNdlIsbnJan(jan, fetchTextFn).catch(() => []);
+result = buildResult(jan, ndlHits, '国立国会図書館');
+}
 }
 if (!result && yahooAppId) {
 const hits = await fetchYahooJan(jan, yahooAppId, fetchJsonFn).catch(() => []);
