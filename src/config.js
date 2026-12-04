@@ -156,5 +156,9 @@ export const config = {
   ollamaUrl: optionalEnv('OLLAMA_URL', 'http://127.0.0.1:11434'),
   ollamaModel: optionalEnv('OLLAMA_MODEL', 'qwen3:8b'),
   ollamaThink: boolEnv('OLLAMA_THINK', true),
-  ollamaKeepAlive: optionalEnv('OLLAMA_KEEP_ALIVE', '10m')
+  ollamaKeepAlive: optionalEnv('OLLAMA_KEEP_ALIVE', '10m'),
+  janLookupChannelIds: listEnv('JAN_LOOKUP_CHANNEL_IDS'),
+  yahooAppId: optionalEnv('YAHOO_APP_ID', ''),
+  rakutenAppId: optionalEnv('RAKUTEN_APP_ID', ''),
+  janCachePath: optionalEnv('JAN_CACHE_PATH', 'data/jan-cache.json')
 };
