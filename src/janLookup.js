@@ -20,7 +20,7 @@ const digits = String(text?? '')
 .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
 .replace(/[\s\-‐ー]/g, '');
 if (!/^\d+$/.test(digits)) return null;
-if (digits.length!== 8 && digits.length!== 12 && digits.length!== 13 && digits.length!== 20) return null;
+if (digits.length!== 8 && digits.length!== 12 && digits.length!== 13 && digits.length!== 18 && digits.length!== 20) return null;
 return digits;
 }
 
@@ -115,6 +115,11 @@ return parseMakerOwnerResults(json);
 
 export function classifyJanCode(jan) {
 const code = String(jan ?? '');
+if (code.length === 18) {
+const head = code.slice(0, 13);
+if (head.startsWith('491') && code[13] === '0') return { kind: '雑誌コード（価格アドオン付き）', detail: '定期刊行物（雑誌）のコードに、本体価格のアドオンコードが続いた形式です。' };
+return { kind: '18桁コード', detail: '' };
+}
 if (code.length === 20) {
 const head = classifyJanCode(code.slice(0, 13));
 if (head.kind.includes('インストア')) return { kind: '値引きコード（上貼りシール）', detail: '多分、元のインストアコードに割引率を組み合わせた値引きラベルのコードです。埋め込み価格と割引率を読み解きます。' };
@@ -124,7 +129,7 @@ if (code.length === 13) {
 const p3 = code.slice(0, 3);
 const n2 = Number(code.slice(0, 2));
 if (p3 === '278') return { kind: 'ISDN（国際標準同人誌番号）', detail: '同人作品向けの番号です。同人誌DB（isdn.jp）の登録情報で照会します。' };
-if (p3 === '491') return { kind: '雑誌コード', detail: '定期刊行物（雑誌）のコードです（雑誌コード ' + code.slice(3, 8) + '）。号ごとの商品名は通常の商品データベースでは引けません。' };
+if (p3 === '491') return { kind: '雑誌コード', detail: '定期刊行物（雑誌）のコードです。号ごとの商品名は通常の商品データベースでは引けません。' };
 if (p3 === '192') return { kind: '書籍コード（2段目）', detail: '書籍JANの2段目のコードです。C分類コードと本体価格が数字の中に入っています（1段目はISBNです）。' };
 if (p3 === '978' || p3 === '979') return { kind: 'ISBN（書籍）', detail: '書籍のコードです。' };
 if (p3 === '977') return { kind: 'ISSN（定期刊行物）', detail: '雑誌・新聞などの定期刊行物のコードです。' };
@@ -154,13 +159,41 @@ return { kind: '不明', detail: '' };
 export function parseJanCode(text) {
 const jan = normalizeJanInput(text);
 if (!jan) return null;
-if (jan.length === 20) return { jan, checkDigitOk: isValidJanCheckDigit(jan.slice(0, 13)) };
+if (jan.length === 20 || jan.length === 18) return { jan, checkDigitOk: isValidJanCheckDigit(jan.slice(0, 13)) };
 return { jan, checkDigitOk: isValidJanCheckDigit(jan)};
 }
 
 // In-store (NON-PLU) codes embed a price in digits 9-12. The 20-digit
 // discount-label form appends a separator digit, a 5-digit block whose
 // value is the discount rate (00040 = 40 percent off), and a final digit.
+// Magazine JAN layout (both systems share 491 + magazine code in the
+// same place; the old system fixes digit 4 to 0 and puts a one-digit
+// year last, the 2026 system splits the two-digit year around the
+// magazine code and issue number). An 18-digit input appends the
+// add-on code: 0 + four-digit base price.
+export function decodeMagazineCode(jan) {
+const code = String(jan ?? '');
+if (code.length !== 13 && code.length !== 18) return null;
+const head = code.slice(0, 13);
+if (!head.startsWith('491')) return null;
+const magazineCode = head.slice(4, 9);
+const issue = head.slice(9, 11);
+let format;
+let year;
+if (head[3] === '0') {
+format = '旧体系';
+year = 2020 + Number(head[11]);
+} else {
+format = '新体系';
+year = 2000 + Number(head[3] + head[11]);
+}
+let price = null;
+if (code.length === 18 && code[13] === '0') {
+price = Number(code.slice(14, 18)) || null;
+}
+return { magazineCode, issue, year, format, price };
+}
+
 export function decodeBookCode(jan) {
 const code = String(jan ?? '');
 if (code.length !== 13 || !code.startsWith('192')) return null;
@@ -558,6 +591,7 @@ url: ''
 export async function lookupJan(jan, options = {}) {
 const { yahooAppId = '', rakutenAppId = '', braveToken = '', cache = null, fetchJsonFn, fetchTextFn } = options;
 if (cache && cache[jan]) return {...cache[jan], fromCache: true};
+if (jan.length === 18) return lookupJan(jan.slice(0, 13), options);
 
 let result = null;
 if (jan.startsWith('278')) {

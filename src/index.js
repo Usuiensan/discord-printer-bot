@@ -34,7 +34,7 @@ import { createPrintBatcher } from './printBatcher.js';
 import { isOwnBotMessage } from './messageFilters.js';
 import { withErrorMention, withSilentFlags } from './discordMessageOptions.js';
 import { acknowledgeSlotInteraction, buildSlotMessage, drawSlot } from './slot.js';
-import { buildJanEmbedData, buildJanLabelBytes, classifyJanCode, decodeBookCode, decodeInstoreCode, expectedCheckDigit, fetchMakerOwner, formatJanReply, isValidJanCheckDigit, loadJanCache, lookupJan, makerCodeOf, parseJanCode, saveJanCache } from './janLookup.js';
+import { buildJanEmbedData, buildJanLabelBytes, classifyJanCode, decodeBookCode, decodeInstoreCode, decodeMagazineCode, expectedCheckDigit, fetchMakerOwner, formatJanReply, isValidJanCheckDigit, loadJanCache, lookupJan, makerCodeOf, parseJanCode, saveJanCache } from './janLookup.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SEQUENCE_STATE_PATH = join(__dirname, '..', 'run', 'print-sequence.json');
@@ -1068,12 +1068,18 @@ async function registerCommands(readyClient) {
 
 function buildJanInfoFields(jan, makerInfo = null) {
   const cls = classifyJanCode(jan);
-  const ok = isValidJanCheckDigit(jan.length === 20 ? jan.slice(0, 13) : jan);
+  const ok = isValidJanCheckDigit(jan.length === 20 || jan.length === 18 ? jan.slice(0, 13) : jan);
   const fields = [
     { name: 'JAN', value: jan, inline: true },
-    { name: 'チェックデジット', value: ok ? '✓ 一致' : '✗ 不一致（末尾は ' + expectedCheckDigit(jan.length === 20 ? jan.slice(0, 13) : jan) + ' が正しい）', inline: true },
+    { name: 'チェックデジット', value: ok ? '✓ 一致' : '✗ 不一致（末尾は ' + expectedCheckDigit(jan.length === 20 || jan.length === 18 ? jan.slice(0, 13) : jan) + ' が正しい）', inline: true },
     { name: 'コード種別', value: cls.kind, inline: true }
   ];
+  const magazine = decodeMagazineCode(jan);
+  if (magazine) {
+    fields.push({ name: '雑誌コード', value: magazine.magazineCode, inline: true });
+    fields.push({ name: '発行', value: magazine.year + '年 ' + Number(magazine.issue) + '月号（' + magazine.format + '）', inline: true });
+    if (magazine.price) fields.push({ name: '本体価格', value: '約' + magazine.price.toLocaleString('ja-JP') + '円', inline: true });
+  }
   const book = decodeBookCode(jan);
   if (book) {
     fields.push({ name: '書籍分類', value: book.classification, inline: true });

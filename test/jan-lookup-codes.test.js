@@ -34,9 +34,10 @@ test('ISBN codes resolve through openBD before shopping sources', async () => {
   assert.equal(result.source, 'openBD（書誌情報）');
 });
 
-test('magazine codes show their magazine code in the classification', async () => {
-  const { classifyJanCode } = await import('../src/janLookup.js');
-  assert.ok(classifyJanCode('4910299310550').detail.includes('02993'));
+test('magazine codes decode their magazine code from digits 5-9', async () => {
+  const { classifyJanCode, decodeMagazineCode } = await import('../src/janLookup.js');
+  assert.equal(classifyJanCode('4910299310550').kind, '雑誌コード');
+  assert.equal(decodeMagazineCode('4910299310550').magazineCode, '29931');
 });
 
 test('ISBN falls back to the National Diet Library when openBD misses', async () => {
@@ -98,4 +99,24 @@ test('book second codes (192) decode classification and price', async () => {
   assert.equal(decodeBookCode('9784072966969'), null);
   const fail = async () => { throw new Error('sources must not be called'); };
   assert.equal(await lookupJan('1920282012807', { yahooAppId: 'x', braveToken: 'x', fetchJsonFn: fail, fetchTextFn: fail }), null);
+});
+
+test('magazine codes decode in both the old and 2026 layouts', async () => {
+  const { decodeMagazineCode, classifyJanCode, parseJanCode } = await import('../src/janLookup.js');
+  assert.deepEqual(decodeMagazineCode('4910299310550'), {
+    magazineCode: '29931', issue: '05', year: 2025, format: '旧体系', price: null
+  });
+  assert.deepEqual(decodeMagazineCode('4912299310165'), {
+    magazineCode: '29931', issue: '01', year: 2026, format: '新体系', price: null
+  });
+  assert.equal(classifyJanCode('4910299310550').kind, '雑誌コード');
+});
+
+test('magazine codes with a price add-on (18 digits) decode the price', async () => {
+  const { decodeMagazineCode, classifyJanCode, parseJanCode } = await import('../src/janLookup.js');
+  assert.deepEqual(parseJanCode('491029931055000600'), { jan: '491029931055000600', checkDigitOk: true });
+  assert.equal(classifyJanCode('491029931055000600').kind, '雑誌コード（価格アドオン付き）');
+  assert.deepEqual(decodeMagazineCode('491029931055000600'), {
+    magazineCode: '29931', issue: '05', year: 2025, format: '旧体系', price: 600
+  });
 });
