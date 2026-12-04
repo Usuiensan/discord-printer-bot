@@ -537,13 +537,13 @@ export class EscPosBuilder {
     return this;
   }
 
-  async image(inputBuffer, { maxWidth = this.widthDots, dither = 'ordered', threshold = 170 } = {}) {
+  async image(inputBuffer, { maxWidth = this.widthDots, dither = 'ordered', threshold = 170, enlarge = false } = {}) {
     const png = await sharp(inputBuffer, { animated: false })
       .rotate()
       .flatten({ background: '#ffffff' })
       .resize({
         width: maxWidth,
-        withoutEnlargement: true,
+        withoutEnlargement: !enlarge,
         fit: 'inside'
       })
       .grayscale()

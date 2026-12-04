@@ -42,7 +42,7 @@ test('template directives suppress the header, set copy count, and are not print
   assert.equal(first.bytes.includes(iconv.encode('!copies', 'cp932')), false);
 });
 
-test('stickers print as images at their natural width or the full paper width', async (t) => {
+test('stickers print as images enlarged to the full paper width', async (t) => {
   const images = new Map();
   for (const width of [96, 500]) {
     images.set(width, await sharp({
@@ -62,7 +62,7 @@ test('stickers print as images at their natural width or the full paper width', 
     stickers: [{ name: 'hogehoge', url: `http://127.0.0.1:${server.address().port}/small.png` }]
   };
   const naturalJob = await buildPrintJob(stickerMessage, config, { printHeader: false });
-  assert.equal(rasterWidth(naturalJob.bytes), 96);
+  assert.equal(rasterWidth(naturalJob.bytes), 384);
   assert.equal(naturalJob.bytes.includes(iconv.encode('[スタンプ: hogehoge]', 'cp932')), false);
   assert.equal((await buildPreviewText(stickerMessage, config)).includes('[スタンプ: hogehoge]'), false);
 
