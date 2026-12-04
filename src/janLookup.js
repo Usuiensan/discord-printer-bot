@@ -253,29 +253,47 @@ return parseYahooHits(json, jan);
 
 export function parseBraveResults(json, jan) {
 const results = Array.isArray(json?.web?.results) ? json.web.results : [];
-const matched = results.filter((result) => {
-const text = String(result.title ?? '') + ' ' + String(result.description ?? '');
-return text.includes(jan);
-});
-const pool = matched.length > 0 ? matched : results;
-const first = pool[0];
-if (!first) return [];
-const rawTitle = String(first.title ?? '');
-const name = rawTitle
+const blockedHost = (url) => {
+try {
+const host = new URL(url).hostname;
+return host.endsWith('.go.jp') || host === 'go.jp' || /file-download/.test(url);
+} catch {
+return true;
+}
+};
+const storePrefixes = [
+'おうちでイオン イオンネットスーパー', 'イオンネットスーパー', 'おうちでイオン',
+'楽天市場', 'Yahoo!ショッピング', 'Amazon.co.jp', 'ヨドバシ.com', 'ビックカメラ.com',
+'セブンネットショッピング', 'LOHACO', 'アスクル', 'イトーヨーカドーネットスーパー'
+];
+for (const result of results) {
+const url = String(result.url ?? '');
+if (!url || blockedHost(url)) continue;
+const rawTitle = String(result.title ?? '');
+const text = rawTitle + ' ' + String(result.description ?? '');
+if (!text.includes(jan)) continue;
+const priceMatch = text.match(/([0-9][0-9,]*)\s*円/);
+if (!priceMatch) continue;
+const price = Number(priceMatch[1].replace(/,/g, ''));
+if (!Number.isFinite(price) || price < 10 || price > 1000000) continue;
+let name = rawTitle
 .split(/\s*[|｜]\s*/)[0]
 .replace(/\s*[-–—]\s*(楽天市場|Yahoo!ショッピング|Amazon|ヨドバシ\.com|ビックカメラ\.com).*$/i, '')
 .trim();
-const text = rawTitle + ' ' + String(first.description ?? '');
-const priceMatch = text.match(/([0-9][0-9,]*)\s*円/);
-const price = priceMatch ? Number(priceMatch[1].replace(/,/g, '')) : NaN;
+for (const prefix of storePrefixes) {
+if (name.startsWith(prefix)) name = name.slice(prefix.length).trim();
+}
+if (!name) continue;
 return [{
 name,
-price: Number.isFinite(price) && price >= 10 && price <= 1000000 ? price : NaN,
+price,
 brand: '',
 productBrand: '',
-imageUrl: String(first.thumbnail?.src ?? ''),
-url: String(first.url ?? '')
-}].filter((hit) => hit.name);
+imageUrl: String(result.thumbnail?.src ?? ''),
+url
+}];
+}
+return [];
 }
 
 export async function fetchBraveJan(jan, token, fetchJsonFn = null) {
@@ -283,7 +301,7 @@ const url = new URL('https://api.search.brave.com/res/v1/web/search');
 url.searchParams.set('q', jan);
 url.searchParams.set('country', 'JP');
 url.searchParams.set('search_lang', 'ja');
-url.searchParams.set('count', '5');
+url.searchParams.set('count', '10');
 const json = fetchJsonFn
 ? await fetchJsonFn(url.toString())
 : await fetch(url, {
