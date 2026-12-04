@@ -90,3 +90,23 @@ test('source lookups overlap in time instead of running sequentially', async () 
   assert.equal(result.source, 'Open Food Facts');
   assert.ok(elapsed < 200, 'expected parallel execution, took ' + elapsed + 'ms');
 });
+
+test('a brave quota failure trips the breaker and never sinks other sources', async () => {
+  const { lookupJan, braveCooldownRemainingMs } = await import('../src/janLookup.js');
+  let braveCalls = 0;
+  const fetchJsonFn = async (url) => {
+    if (url.includes('brave')) { braveCalls += 1; throw new Error('HTTP 429 for api.search.brave.com'); }
+    if (url.includes('yahooapis')) {
+      const jan = new URL(url).searchParams.get('jan_code');
+      return { hits: [{ name: 'ポカリスエット 500ml', price: 158, janCode: jan, brand: { name: '大塚製薬' } }] };
+    }
+    return { status: 0 };
+  };
+  const first = await lookupJan('4987035348702', { yahooAppId: 'y', braveToken: 'b', fetchJsonFn });
+  assert.equal(first.source, 'Yahoo!ショッピング');
+  assert.equal(braveCalls, 1);
+  assert.ok(braveCooldownRemainingMs() > 0);
+  const second = await lookupJan('4901234567890', { yahooAppId: 'y', braveToken: 'b', fetchJsonFn });
+  assert.equal(second.source, 'Yahoo!ショッピング');
+  assert.equal(braveCalls, 1, 'brave must stay silent while cooling down');
+});
