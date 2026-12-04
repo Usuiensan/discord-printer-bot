@@ -1076,9 +1076,9 @@ function buildJanInfoFields(jan, makerInfo = null) {
   ];
   const decoded = decodeInstoreCode(jan);
   if (decoded?.isDiscountLabel) {
-    fields.push({ name: '値引き内容（推定）', value: '元の価格 約' + decoded.basePrice.toLocaleString('ja-JP') + '円 → ' + decoded.discountRate + '%引きで 約' + decoded.finalPrice.toLocaleString('ja-JP') + '円', inline: false });
+    fields.push({ name: '値引き内容（推定）', value: '元の価格 約' + decoded.basePrice.toLocaleString('ja-JP') + '円 → ' + decoded.discountRate + '%引きで 約' + decoded.finalPrice.toLocaleString('ja-JP') + '円（税抜きか税込かはバーコードからは分かりません）', inline: false });
   } else if (decoded?.price) {
-    fields.push({ name: '埋め込み価格（推定）', value: '約' + decoded.price.toLocaleString('ja-JP') + '円（おそらく税抜き）', inline: true });
+    fields.push({ name: '埋め込み価格（推定）', value: '約' + decoded.price.toLocaleString('ja-JP') + '円（税抜きか税込かはバーコードからは分かりません）', inline: true });
   }
   if (makerInfo?.code) {
     fields.push({ name: 'メーカーコード', value: makerInfo.code + (makerInfo.owner ? '（持ち主：' + makerInfo.owner + '）' : ''), inline: false });

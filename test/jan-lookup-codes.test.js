@@ -81,3 +81,12 @@ test('in-store and discount codes never hit shopping sources', async () => {
   assert.equal(await lookupJan('0283125701780', { yahooAppId: 'x', braveToken: 'x', fetchJsonFn: fail, fetchTextFn: fail }), null);
   assert.equal(await lookupJan('02321284036581000409', { yahooAppId: 'x', braveToken: 'x', fetchJsonFn: fail, fetchTextFn: fail }), null);
 });
+
+test('UPC in-store codes (12 digits) decode the embedded price', async () => {
+  const { parseJanCode, classifyJanCode, decodeInstoreCode, lookupJan } = await import('../src/janLookup.js');
+  assert.deepEqual(parseJanCode('220885602131'), { jan: '220885602131', checkDigitOk: true });
+  assert.equal(classifyJanCode('220885602131').kind, 'インストアコード（UPC）');
+  assert.deepEqual(decodeInstoreCode('220885602131'), { price: 213 });
+  const fail = async () => { throw new Error('sources must not be called'); };
+  assert.equal(await lookupJan('220885602131', { yahooAppId: 'x', braveToken: 'x', fetchJsonFn: fail, fetchTextFn: fail }), null);
+});

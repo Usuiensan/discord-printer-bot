@@ -23,12 +23,12 @@ const digits = String(text?? '')
 .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
 .replace(/[\s\-‐ー]/g, '');
 if (!/^\d+$/.test(digits)) return null;
-if (digits.length!== 8 && digits.length!== 13 && digits.length!== 20) return null;
+if (digits.length!== 8 && digits.length!== 12 && digits.length!== 13 && digits.length!== 20) return null;
 return digits;
 }
 
 export function isValidJanCheckDigit(jan) {
-if (!/^\d{8}$|^\d{13}$/.test(jan?? '')) return false;
+if (!/^\d{8}$|^\d{12}$|^\d{13}$/.test(jan?? '')) return false;
 const digits = [...jan].map(Number);
 const check = digits.pop();
 // EAN-13: weights 1,3,1,3... from the left. EAN-8: weights 3,1,3,1...
@@ -41,7 +41,7 @@ return (10 - (sum % 10)) % 10 === check;
 }
 
 export function expectedCheckDigit(jan) {
-if (!/^\d{8}$|^\d{13}$/.test(jan ?? '')) return null;
+if (!/^\d{8}$|^\d{12}$|^\d{13}$/.test(jan ?? '')) return null;
 const digits = [...jan].map(Number);
 const startWeight = jan.length === 13 ? 1 : 3;
 const sum = digits.slice(0, -1).reduce((total, digit, index) => {
@@ -120,6 +120,11 @@ if (n2 === 2 || n2 === 4) return { kind: 'インストアコード', detail: '�
 if (n2 === 45 || n2 === 49) return { kind: '通常のJAN（13桁）', detail: '日本の事業者が登録した商品コードです。' };
 return { kind: 'EAN（海外等）', detail: '日本のJAN（45/49始まり）以外の国・地域で登録された商品コードの可能性があります。' };
 }
+if (code.length === 12) {
+const inner = classifyJanCode('0' + code);
+if (inner.kind.includes('インストア')) return { kind: 'インストアコード（UPC）', detail: '多分、UPC形式（12桁）のインストアコードです。価格が数字の中に埋め込まれている形式で、メーカー商品ではないため商品名は引けません。' };
+return { kind: 'UPC-A（海外商品）', detail: '北米の商品コード（UPC-A）の可能性があります。' };
+}
 if (code.length === 8) {
 const n2 = Number(code.slice(0, 2));
 if (n2 === 45 || n2 === 49) return { kind: '通常のJAN（8桁）', detail: '主に小型商品に付ける短い商品コードです。' };
@@ -148,6 +153,7 @@ const rate = Number(code.slice(14, 19));
 if (!basePrice || !rate || rate >= 100) return null;
 return { isDiscountLabel: true, basePrice, discountRate: rate, finalPrice: Math.round(basePrice * (100 - rate) / 100) };
 }
+if (code.length === 12) return decodeInstoreCode('0' + code);
 if (code.length !== 13) return null;
 if (!classifyJanCode(code).kind.includes('インストア')) return null;
 const price = Number(code.slice(8, 12));
