@@ -160,5 +160,6 @@ export const config = {
   janLookupChannelIds: listEnv('JAN_LOOKUP_CHANNEL_IDS'),
   yahooAppId: optionalEnv('YAHOO_APP_ID', ''),
   rakutenAppId: optionalEnv('RAKUTEN_APP_ID', ''),
+  braveSearchApiKey: optionalEnv('BRAVE_SEARCH_API_KEY', ''),
   janCachePath: optionalEnv('JAN_CACHE_PATH', 'data/jan-cache.json')
 };

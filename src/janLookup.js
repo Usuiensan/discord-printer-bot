@@ -40,6 +40,43 @@ return total + digit * weight;
 return (10 - (sum % 10)) % 10 === check;
 }
 
+export function expectedCheckDigit(jan) {
+if (!/^\d{8}$|^\d{13}$/.test(jan ?? '')) return null;
+const digits = [...jan].map(Number);
+const startWeight = jan.length === 13 ? 1 : 3;
+const sum = digits.slice(0, -1).reduce((total, digit, index) => {
+const weight = index % 2 === 0 ? startWeight : startWeight === 1 ? 3 : 1;
+return total + digit * weight;
+}, 0);
+return (10 - (sum % 10)) % 10;
+}
+
+export function classifyJanCode(jan) {
+const code = String(jan ?? '');
+if (code.length === 13) {
+const p3 = code.slice(0, 3);
+const n2 = Number(code.slice(0, 2));
+if (p3 === '491') return { kind: '雑誌コード', detail: '定期刊行物（雑誌）のコードです。商品名は通常の商品データベースでは引けません。' };
+if (p3 === '978' || p3 === '979') return { kind: 'ISBN（書籍）', detail: '書籍のコードです。' };
+if (p3 === '977') return { kind: 'ISSN（定期刊行物）', detail: '雑誌・新聞などの定期刊行物のコードです。' };
+if (n2 >= 20 && n2 <= 29) {
+if (n2 >= 21 && n2 <= 27) {
+return { kind: 'インストアコード（NON-PLU）', detail: '多分、生鮮・計量商品にお店側が付けたコードです。価格や量目が数字の中に埋め込まれている形式で、メーカー商品ではないため商品名は引けません。' };
+}
+return { kind: 'インストアコード', detail: '多分、お店が独自に付けたコード（単品管理・クーポン等）です。メーカー商品ではないため商品名は引けません。' };
+}
+if (n2 === 2 || n2 === 4) return { kind: 'インストアコード', detail: '多分、お店が独自に付けたコードです。メーカー商品ではないため商品名は引けません。' };
+if (n2 === 45 || n2 === 49) return { kind: '通常のJAN（13桁）', detail: '日本の事業者が登録した商品コードです。' };
+return { kind: 'EAN（海外等）', detail: '日本のJAN（45/49始まり）以外の国・地域で登録された商品コードの可能性があります。' };
+}
+if (code.length === 8) {
+const n2 = Number(code.slice(0, 2));
+if (n2 === 45 || n2 === 49) return { kind: '通常のJAN（8桁）', detail: '主に小型商品に付ける短い商品コードです。' };
+return { kind: '8桁コード', detail: '店舗独自のインストアコード等の可能性があります。' };
+}
+return { kind: '不明', detail: '' };
+}
+
 export function parseJanCode(text) {
 const jan = normalizeJanInput(text);
 if (!jan) return null;
@@ -214,6 +251,51 @@ const json = await fetchJsonFn(url.toString());
 return parseYahooHits(json, jan);
 }
 
+export function parseBraveResults(json, jan) {
+const results = Array.isArray(json?.web?.results) ? json.web.results : [];
+const matched = results.filter((result) => {
+const text = String(result.title ?? '') + ' ' + String(result.description ?? '');
+return text.includes(jan);
+});
+const pool = matched.length > 0 ? matched : results;
+const first = pool[0];
+if (!first) return [];
+const rawTitle = String(first.title ?? '');
+const name = rawTitle
+.split(/\s*[|｜]\s*/)[0]
+.replace(/\s*[-–—]\s*(楽天市場|Yahoo!ショッピング|Amazon|ヨドバシ\.com|ビックカメラ\.com).*$/i, '')
+.trim();
+const text = rawTitle + ' ' + String(first.description ?? '');
+const priceMatch = text.match(/([0-9][0-9,]*)\s*円/);
+const price = priceMatch ? Number(priceMatch[1].replace(/,/g, '')) : NaN;
+return [{
+name,
+price: Number.isFinite(price) && price >= 10 && price <= 1000000 ? price : NaN,
+brand: '',
+productBrand: '',
+imageUrl: String(first.thumbnail?.src ?? ''),
+url: String(first.url ?? '')
+}].filter((hit) => hit.name);
+}
+
+export async function fetchBraveJan(jan, token, fetchJsonFn = null) {
+const url = new URL('https://api.search.brave.com/res/v1/web/search');
+url.searchParams.set('q', jan);
+url.searchParams.set('country', 'JP');
+url.searchParams.set('search_lang', 'ja');
+url.searchParams.set('count', '5');
+const json = fetchJsonFn
+? await fetchJsonFn(url.toString())
+: await fetch(url, {
+headers: { Accept: 'application/json', 'X-Subscription-Token': token },
+signal: AbortSignal.timeout(8000)
+}).then(async (response) => {
+if (!response.ok) throw new Error('HTTP ' + response.status + ' for api.search.brave.com');
+return response.json();
+});
+return parseBraveResults(json, jan);
+}
+
 export async function fetchRakutenJan(jan, appId, fetchJsonFn = fetchJson) {
 await waitRakutenSlot();
 const url = new URL('https://app.rakuten.co.jp/services/api/IchibaItem/Search/20220601');
@@ -264,7 +346,7 @@ await writeFile(cachePath, `${JSON.stringify(cache, null, 2)}\n`, 'utf8');
 }
 
 export async function lookupJan(jan, options = {}) {
-const { yahooAppId = '', rakutenAppId = '', cache = null, fetchJsonFn} = options;
+const { yahooAppId = '', rakutenAppId = '', braveToken = '', cache = null, fetchJsonFn} = options;
 if (cache && cache[jan]) return {...cache[jan], fromCache: true};
 
 let result = null;
@@ -275,6 +357,10 @@ result = buildResult(jan, hits, 'Yahoo!ショッピング');
 if (!result && rakutenAppId) {
 const hits = await fetchRakutenJan(jan, rakutenAppId, fetchJsonFn).catch(() => []);
 result = buildResult(jan, hits, '楽天市場');
+}
+if (!result && braveToken) {
+const hits = await fetchBraveJan(jan, braveToken, fetchJsonFn).catch(() => []);
+result = buildResult(jan, hits, 'Brave検索');
 }
 if (result && cache) cache[jan] = result;
 return result;
@@ -301,6 +387,8 @@ description: result.name && result.name !== result.shortName ? result.name : nul
 fields: [
 { name: 'JAN', value: result.jan, inline: true },
 { name: '販売・製造', value: result.maker, inline: true },
+{ name: 'チェックデジット', value: isValidJanCheckDigit(result.jan) ? '✓ 一致' : '✗ 不一致', inline: true },
+{ name: 'コード種別', value: classifyJanCode(result.jan).kind, inline: true },
 { name: '小売価格', value: priceText(result), inline: false }
 ],
 imageUrl: result.imageUrl || '',
