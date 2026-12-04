@@ -34,7 +34,7 @@ import { createPrintBatcher } from './printBatcher.js';
 import { isOwnBotMessage } from './messageFilters.js';
 import { withErrorMention, withSilentFlags } from './discordMessageOptions.js';
 import { acknowledgeSlotInteraction, buildSlotMessage, drawSlot } from './slot.js';
-import { buildJanEmbedData, buildJanLabelBytes, formatJanReply, loadJanCache, lookupJan, parseJanCode, saveJanCache } from './janLookup.js';
+import { buildJanEmbedData, buildJanLabelBytes, classifyJanCode, expectedCheckDigit, formatJanReply, isValidJanCheckDigit, loadJanCache, lookupJan, parseJanCode, saveJanCache } from './janLookup.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SEQUENCE_STATE_PATH = join(__dirname, '..', 'run', 'print-sequence.json');
@@ -92,12 +92,18 @@ async function handleJanLookupMessage(message) {
   if (!parsed) return;
   const replySilent = (content) =>
     message.reply(withSilentFlags({ content, allowedMentions: { parse: [] } })).catch(() => {});
+  const janInfo = buildJanInfoFields(parsed.jan);
   if (!parsed.checkDigitOk) {
-    await replySilent(`JAN ${parsed.jan}：チェックデジットが合いません。数字を確認してください。`);
+    const embed = new EmbedBuilder()
+      .setTitle('チェックデジットが合いません')
+      .setColor(0xc53030)
+      .setDescription('末尾の数字が計算と一致しません。数字を確認してください。' + (janInfo.cls.detail ? '\n' + janInfo.cls.detail : ''))
+      .addFields(janInfo.fields);
+    await message.reply(withSilentFlags({ embeds: [embed], allowedMentions: { parse: [] } })).catch(() => {});
     return;
   }
-  if (!config.yahooAppId && !config.rakutenAppId) {
-    await replySilent('JAN検索APIが未設定です（YAHOO_APP_ID / RAKUTEN_APP_ID）。');
+  if (!config.yahooAppId && !config.rakutenAppId && !config.braveSearchApiKey) {
+    await replySilent('JAN検索APIが未設定です（YAHOO_APP_ID / RAKUTEN_APP_ID / BRAVE_SEARCH_API_KEY）。');
     return;
   }
   const cache = await ensureJanCache();
@@ -105,6 +111,7 @@ async function handleJanLookupMessage(message) {
   const result = await lookupJan(parsed.jan, {
     yahooAppId: config.yahooAppId,
     rakutenAppId: config.rakutenAppId,
+    braveToken: config.braveSearchApiKey,
     cache
   }).catch((error) => {
     console.error(`JAN lookup failed for ${parsed.jan}:`, error);
@@ -114,7 +121,22 @@ async function handleJanLookupMessage(message) {
     await saveJanCache(config.janCachePath, cache).catch(() => {});
   }
   if (!result) {
-    await replySilent('JAN ' + parsed.jan + '：商品が見つかりませんでした。');
+    const embed = new EmbedBuilder()
+      .setTitle('商品が見つかりませんでした')
+      .setColor(0x718096)
+      .addFields(janInfo.fields);
+    const detail = janInfo.cls.kind.startsWith('通常のJAN')
+      ? 'Yahoo!ショッピング／楽天市場に取扱いがない商品の可能性があります。'
+      : janInfo.cls.detail;
+    if (detail) embed.setDescription(detail);
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId('jan:print:' + parsed.jan)
+        .setLabel('バーコード印刷')
+        .setEmoji('🏷️')
+        .setStyle(ButtonStyle.Primary)
+    );
+    await message.reply(withSilentFlags({ embeds: [embed], components: [row], allowedMentions: { parse: [] } })).catch(() => {});
     return;
   }
   const data = buildJanEmbedData(result);
@@ -1008,6 +1030,19 @@ async function registerCommands(readyClient) {
   }
 }
 
+function buildJanInfoFields(jan) {
+  const cls = classifyJanCode(jan);
+  const ok = isValidJanCheckDigit(jan);
+  return {
+    cls,
+    fields: [
+      { name: 'JAN', value: jan, inline: true },
+      { name: 'チェックデジット', value: ok ? '✓ 一致' : '✗ 不一致（末尾は ' + expectedCheckDigit(jan) + ' が正しい）', inline: true },
+      { name: 'コード種別', value: cls.kind, inline: true }
+    ]
+  };
+}
+
 async function handleJanPrintButton(interaction) {
   const jan = interaction.customId.slice('jan:print:'.length);
   const flags = MessageFlags.Ephemeral | MessageFlags.SuppressNotifications;
@@ -1026,13 +1061,23 @@ async function handleJanPrintButton(interaction) {
       result = await lookupJan(jan, {
         yahooAppId: config.yahooAppId,
         rakutenAppId: config.rakutenAppId,
+        braveToken: config.braveSearchApiKey,
         cache
       });
       if (result) await saveJanCache(config.janCachePath, cache).catch(() => {});
     }
     if (!result) {
-      await interaction.editReply({ content: 'JAN ' + jan + '：商品情報が見つかりませんでした。' });
-      return;
+      const cls = classifyJanCode(jan);
+      result = {
+        jan,
+        name: cls.kind,
+        shortName: cls.kind,
+        maker: '不明',
+        price: null,
+        source: '',
+        imageUrl: '',
+        url: ''
+      };
     }
     let imageBuffer = null;
     if (result.imageUrl) {
