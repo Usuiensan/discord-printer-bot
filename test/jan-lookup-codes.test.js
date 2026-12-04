@@ -38,3 +38,21 @@ test('magazine codes show their magazine code in the classification', async () =
   const { classifyJanCode } = await import('../src/janLookup.js');
   assert.ok(classifyJanCode('4910299310550').detail.includes('02993'));
 });
+
+test('ISBN falls back to the National Diet Library when openBD misses', async () => {
+  const { lookupJan } = await import('../src/janLookup.js');
+  const result = await lookupJan('9784000000000', {
+    fetchJsonFn: async (url) => {
+      if (url.includes('api.openbd.jp')) return [null];
+      throw new Error('unexpected json source: ' + url);
+    },
+    fetchTextFn: async (url) => {
+      assert.ok(url.includes('ndlsearch.ndl.go.jp'));
+      return '<rss><channel><title>9784000000000 - 国立国会図書館サーチ OpenSearch</title>'
+        + '<item><title>NDLの本</title><dc:publisher>NDL出版</dc:publisher><dcndl:price>1500円</dcndl:price></item></channel></rss>';
+    }
+  });
+  assert.equal(result.name, 'NDLの本');
+  assert.equal(result.maker, 'NDL出版');
+  assert.equal(result.source, '国立国会図書館');
+});
