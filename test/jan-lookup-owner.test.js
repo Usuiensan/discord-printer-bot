@@ -27,10 +27,10 @@ test('embed hides the maker field when unknown and shows the maker code', () => 
   };
   const data = buildJanEmbedData(result, { code: '4901750', owner: '日本製紙クレシア' });
   const names = data.fields.map((field) => field.name);
-  assert.ok(!names.includes('販売・製造'));
+  assert.ok(!names.includes('ブランド'));
   const makerField = data.fields.find((field) => field.name === 'メーカーコード');
   assert.equal(makerField.value, '4901750（持ち主：日本製紙クレシア）');
 
   const known = buildJanEmbedData({ ...result, maker: '明治' }, { code: '4901750', owner: '明治' });
-  assert.ok(known.fields.some((field) => field.name === '販売・製造' && field.value === '明治'));
+  assert.ok(known.fields.some((field) => field.name === 'ブランド' && field.value === '明治'));
 });

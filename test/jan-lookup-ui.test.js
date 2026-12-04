@@ -39,7 +39,7 @@ test('embed data is a table of jan, maker and price with the product image', () 
   assert.equal(data.imageUrl, 'https://example.jp/m.jpg');
   const byName = Object.fromEntries(data.fields.map((field) => [field.name, field.value]));
   assert.equal(byName.JAN, '4987035348702');
-  assert.equal(byName['販売・製造'], '大塚製薬');
+  assert.equal(byName['ブランド'], '大塚製薬');
   assert.match(byName['小売価格'], /約3,126円/);
   assert.match(byName['小売価格'], /1本あたり約130円/);
 });

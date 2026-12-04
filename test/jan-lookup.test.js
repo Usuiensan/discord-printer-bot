@@ -27,17 +27,15 @@ test('validates EAN-8 check digits', () => {
   assert.equal(isValidJanCheckDigit('4901002004515'), false);
 });
 
-test('shortens product names to at most 16 full-width characters', () => {
-  const cases = [
-    ['大塚製薬 ポカリスエット 500ml ペットボトル', '大塚製薬'],
-    ['サントリー天然水スパークリングレモン 500ml', 'サントリー'],
-    ['エスビー食品 本生 本わさび 43g チューブ入り', 'エスビー食品'],
-    ['カルビー ポテトチップス うすしお味 60g', 'カルビー']
-  ];
-  for (const [name, brand] of cases) {
-    const short = shortenProductName(name, brand);
-    assert.ok(fullWidthLength(short) <= 16, `${short} is ${fullWidthLength(short)} chars`);
-  }
+test('cleans product names without truncating them', () => {
+  assert.equal(
+    shortenProductName('大塚製薬 ポカリスエット 500ml ペットボトル', '大塚製薬'),
+    'ポカリスエット５００ｍｌペットボトル'
+  );
+  assert.equal(
+    shortenProductName('サントリー天然水スパークリングレモン 500ml', 'サントリー'),
+    '天然水スパークリングレモン５００ｍｌ'
+  );
   assert.equal(shortenProductName('ポカリスエット 300ml', '大塚製薬'), 'ポカリスエット３００ｍｌ');
 });
 
@@ -85,9 +83,9 @@ test('builds and formats a reply within the spec', () => {
   ], 'Yahoo!ショッピング');
   const reply = formatJanReply(result);
   assert.match(reply, /商品名：ポカリスエット/);
-  assert.match(reply, /販売・製造：大塚製薬/);
+  assert.match(reply, /ブランド：大塚製薬/);
   assert.match(reply, /小売価格：約160円/);
-  assert.ok(fullWidthLength(result.shortName) <= 16);
+  assert.equal(result.shortName, 'ポカリスエット５００ｍｌ');
 });
 
 test('lookup uses Yahoo first and caches the result', async () => {

@@ -15,9 +15,6 @@ const PROMO_PHRASES = [
 'あす楽', '即日発送', '新品', '未開封', '正規品', '国内正規品'
 ];
 
-const CAPACITY_SUFFIX_PATTERN =
-/(\d+(?:[.,]\d+)?\s*(?:ml|mL|ML|L|リットル|g|kg|mg|枚|個|本|袋|錠|粒|包|缶|食|回分|日分|人分|m|cm|mm|組|巻|足|色|種))\s*$/i;
-
 export function normalizeJanInput(text) {
 const digits = String(text?? '')
 .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
@@ -215,16 +212,7 @@ return capacity? ' ' + capacity[0]: ' ';
 });
 cleaned = cleaned.replace(/\s+/g, ' ').trim();
 const compact = cleaned.replace(/ /g, '');
-const full = toFullWidth(compact);
-if (fullWidthLength(full) <= 16) return full;
-const capacityMatch = compact.match(CAPACITY_SUFFIX_PATTERN);
-const suffix = capacityMatch? toFullWidth(capacityMatch[1].replace(/ /g, '')): '';
-const suffixLen = fullWidthLength(suffix);
-const mainPart = suffix? compact.slice(0, compact.length - capacityMatch[1].length): compact;
-const mainFull = toFullWidth(mainPart);
-const budget = Math.max(0, 16 - suffixLen);
-const truncated = [...mainFull].slice(0, budget).join('').replace(/[・、,，]$/u, '');
-return [...(truncated + suffix)].slice(0, 16).join('');
+return toFullWidth(compact);
 }
 
 export function extractPackCount(name) {
@@ -618,7 +606,7 @@ const fields = [
 { name: 'JAN', value: result.jan, inline: true }
 ];
 if (result.maker && result.maker !== '不明') {
-fields.push({ name: '販売・製造', value: result.maker, inline: true });
+fields.push({ name: 'ブランド', value: result.maker, inline: true });
 }
 fields.push(
 { name: 'チェックデジット', value: isValidJanCheckDigit(result.jan) ? '✓ 一致' : '✗ 不一致', inline: true },
@@ -657,7 +645,7 @@ printer.size(2, 2);
 printer.line(result.shortName);
 printer.size(1, 1);
 printer.bold(false);
-if (result.maker && result.maker !== '不明') printer.line('販売・製造：' + result.maker);
+if (result.maker && result.maker !== '不明') printer.line('ブランド：' + result.maker);
 printer.line('小売価格：' + priceText(result));
 printer.line('JAN ' + result.jan);
 printer.feed(1);
@@ -675,7 +663,7 @@ const lines = [
 `JAN ${result.jan}`,
 `商品名：${result.shortName}`
 ];
-if (result.maker && result.maker !== '不明') lines.push(`販売・製造：${result.maker}`);
+if (result.maker && result.maker !== '不明') lines.push(`ブランド：${result.maker}`);
 if (result.price) {
 
 const price = result.price;
