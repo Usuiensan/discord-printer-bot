@@ -51,6 +51,51 @@ return total + digit * weight;
 return (10 - (sum % 10)) % 10;
 }
 
+// JAN maker (GS1 company) code: JAN-13 uses the leading 7 digits for the
+// classic allocations; JAN-8 uses 4.
+export function makerCodeOf(jan) {
+const digits = String(jan?? '');
+if (digits.length === 13) return digits.slice(0, 7);
+if (digits.length === 8) return digits.slice(0, 4);
+return '';
+}
+
+// Best-effort owner of a maker code from Brave search results for the
+// prefix: a non-shopping page whose title leads with the company name
+// (e.g. "日本製紙クレシア | unico"). Returns '' when nothing plausible.
+export function parseMakerOwnerResults(json) {
+const results = Array.isArray(json?.web?.results)? json.web.results: [];
+for (const result of results) {
+const url = String(result.url?? '');
+if (/shopping|rakuten|amazon|yodobashi|biccamera/i.test(url)) continue;
+const segment = String(result.title?? '').split(/[|｜]/)[0].trim();
+if (segment.length < 2 || segment.length > 20) continue;
+if (/[\[\]（）()]|商品|通販|一覧|から探す|メーカー名|メーカーコード|登録|台帳|方法|解説|調べる|検索サイト|とは|リスト|コード表|価格表/.test(segment)) continue;
+if (!/^[ァ-ヶー・A-Za-zＡ-Ｚａ-ｚ一-龥＆&株式会社]+$/.test(segment)) continue;
+return segment;
+}
+return '';
+}
+
+export async function fetchMakerOwner(makerCode, token, fetchJsonFn = null) {
+if (!makerCode ||!token) return '';
+const url = new URL('https://api.search.brave.com/res/v1/web/search');
+url.searchParams.set('q', 'メーカーコード ' + makerCode);
+url.searchParams.set('country', 'JP');
+url.searchParams.set('search_lang', 'ja');
+url.searchParams.set('count', '8');
+const json = fetchJsonFn
+? await fetchJsonFn(url.toString())
+: await fetch(url, {
+headers: { Accept: 'application/json', 'X-Subscription-Token': token},
+signal: AbortSignal.timeout(8000)
+}).then(async (response) => {
+if (!response.ok) throw new Error('HTTP ' + response.status + ' for api.search.brave.com');
+return response.json();
+});
+return parseMakerOwnerResults(json);
+}
+
 export function classifyJanCode(jan) {
 const code = String(jan ?? '');
 if (code.length === 13) {
@@ -411,18 +456,30 @@ return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） 
 return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.count + '件の中央値（' + range + '）';
 }
 
-export function buildJanEmbedData(result) {
+export function buildEmbedFields(result, makerInfo = null) {
+const fields = [
+{ name: 'JAN', value: result.jan, inline: true }
+];
+if (result.maker && result.maker !== '不明') {
+fields.push({ name: '販売・製造', value: result.maker, inline: true });
+}
+fields.push(
+{ name: 'チェックデジット', value: isValidJanCheckDigit(result.jan) ? '✓ 一致' : '✗ 不一致', inline: true },
+{ name: 'コード種別', value: classifyJanCode(result.jan).kind, inline: true },
+{ name: '小売価格', value: priceText(result), inline: false }
+);
+if (makerInfo?.code) {
+fields.push({ name: 'メーカーコード', value: makerInfo.code + (makerInfo.owner ? '（持ち主：' + makerInfo.owner + '）' : ''), inline: false });
+}
+return fields;
+}
+
+export function buildJanEmbedData(result, makerInfo = null) {
 if (!result) return null;
 return {
 title: result.shortName,
 description: result.name && result.name !== result.shortName ? result.name : null,
-fields: [
-{ name: 'JAN', value: result.jan, inline: true },
-{ name: '販売・製造', value: result.maker, inline: true },
-{ name: 'チェックデジット', value: isValidJanCheckDigit(result.jan) ? '✓ 一致' : '✗ 不一致', inline: true },
-{ name: 'コード種別', value: classifyJanCode(result.jan).kind, inline: true },
-{ name: '小売価格', value: priceText(result), inline: false }
-],
+fields: buildEmbedFields(result, makerInfo),
 imageUrl: result.imageUrl || '',
 url: result.url || '',
 footer: result.source + ' / ボタンで商品ラベル（情報＋写真＋バーコード）を印刷できます'
@@ -434,7 +491,7 @@ const printer = new EscPosBuilder({ widthDots });
 printer.initialize();
 printer.align('center');
 if (imageBuffer) {
-await printer.image(imageBuffer, { maxWidth: 360, dither: 'ordered' });
+await printer.image(imageBuffer, { maxWidth: widthDots, dither: 'ordered', enlarge: true });
 printer.feed(1);
 }
 printer.align('left');
@@ -443,7 +500,7 @@ printer.size(2, 2);
 printer.line(result.shortName);
 printer.size(1, 1);
 printer.bold(false);
-printer.line('販売・製造：' + result.maker);
+if (result.maker && result.maker !== '不明') printer.line('販売・製造：' + result.maker);
 printer.line('小売価格：' + priceText(result));
 printer.line('JAN ' + result.jan);
 printer.feed(1);
@@ -457,9 +514,9 @@ export function formatJanReply(result) {
 if (!result) return null;
 const lines = [
 `JAN ${result.jan}`,
-`商品名：${result.shortName}`,
-`販売・製造：${result.maker}`
+`商品名：${result.shortName}`
 ];
+if (result.maker && result.maker !== '不明') lines.push(`販売・製造：${result.maker}`);
 if (result.price) {
 
 const price = result.price;

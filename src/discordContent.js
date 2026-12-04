@@ -2044,6 +2044,7 @@ async function printImageItems(printer, imageItems, config, warnings, options = 
       await printer.image(bytes, {
         maxWidth,
         dither: config.imageDitherMode,
+        enlarge: true,
       });
     } catch (error) {
       printTextLine(printer, `[画像取得失敗: ${item.label || item.url}]`, warnings);
@@ -2065,6 +2066,7 @@ async function printStickers(printer, message, config, warnings, textPrintImages
       await printer.image(bytes, {
         maxWidth: config.printWidthDots,
         dither: config.imageDitherMode,
+        enlarge: true,
       });
     } catch (error) {
       printTextLine(printer, `[スタンプ取得失敗: ${sticker.name}]`, warnings);

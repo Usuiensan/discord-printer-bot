@@ -34,7 +34,7 @@ import { createPrintBatcher } from './printBatcher.js';
 import { isOwnBotMessage } from './messageFilters.js';
 import { withErrorMention, withSilentFlags } from './discordMessageOptions.js';
 import { acknowledgeSlotInteraction, buildSlotMessage, drawSlot } from './slot.js';
-import { buildJanEmbedData, buildJanLabelBytes, classifyJanCode, expectedCheckDigit, formatJanReply, isValidJanCheckDigit, loadJanCache, lookupJan, parseJanCode, saveJanCache } from './janLookup.js';
+import { buildJanEmbedData, buildJanLabelBytes, classifyJanCode, expectedCheckDigit, fetchMakerOwner, formatJanReply, isValidJanCheckDigit, loadJanCache, lookupJan, makerCodeOf, parseJanCode, saveJanCache } from './janLookup.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SEQUENCE_STATE_PATH = join(__dirname, '..', 'run', 'print-sequence.json');
@@ -92,7 +92,7 @@ async function handleJanLookupMessage(message) {
   if (!parsed) return;
   const replySilent = (content) =>
     message.reply(withSilentFlags({ content, allowedMentions: { parse: [] } })).catch(() => {});
-  const janInfo = buildJanInfoFields(parsed.jan);
+  const janInfo = buildJanInfoFields(parsed.jan, { code: makerCodeOf(parsed.jan), owner: '' });
   if (!parsed.checkDigitOk) {
     const embed = new EmbedBuilder()
       .setTitle('チェックデジットが合いません')
@@ -120,11 +120,12 @@ async function handleJanLookupMessage(message) {
   if (result && !wasCached) {
     await saveJanCache(config.janCachePath, cache).catch(() => {});
   }
+  const makerInfo = await resolveJanMakerInfo(parsed.jan, result, cache);
   if (!result) {
     const embed = new EmbedBuilder()
       .setTitle('商品が見つかりませんでした')
       .setColor(0x718096)
-      .addFields(janInfo.fields);
+      .addFields(buildJanInfoFields(parsed.jan, makerInfo).fields);
     const detail = janInfo.cls.kind.startsWith('通常のJAN')
       ? 'Yahoo!ショッピング／楽天市場に取扱いがない商品の可能性があります。'
       : janInfo.cls.detail;
@@ -139,7 +140,7 @@ async function handleJanLookupMessage(message) {
     await message.reply(withSilentFlags({ embeds: [embed], components: [row], allowedMentions: { parse: [] } })).catch(() => {});
     return;
   }
-  const data = buildJanEmbedData(result);
+  const data = buildJanEmbedData(result, makerInfo);
   const embed = new EmbedBuilder()
     .setTitle(data.title)
     .setColor(0x2b6cb0)
@@ -1030,19 +1031,33 @@ async function registerCommands(readyClient) {
   }
 }
 
-function buildJanInfoFields(jan) {
+function buildJanInfoFields(jan, makerInfo = null) {
   const cls = classifyJanCode(jan);
   const ok = isValidJanCheckDigit(jan);
-  return {
-    cls,
-    fields: [
-      { name: 'JAN', value: jan, inline: true },
-      { name: 'チェックデジット', value: ok ? '✓ 一致' : '✗ 不一致（末尾は ' + expectedCheckDigit(jan) + ' が正しい）', inline: true },
-      { name: 'コード種別', value: cls.kind, inline: true }
-    ]
-  };
+  const fields = [
+    { name: 'JAN', value: jan, inline: true },
+    { name: 'チェックデジット', value: ok ? '✓ 一致' : '✗ 不一致（末尾は ' + expectedCheckDigit(jan) + ' が正しい）', inline: true },
+    { name: 'コード種別', value: cls.kind, inline: true }
+  ];
+  if (makerInfo?.code) {
+    fields.push({ name: 'メーカーコード', value: makerInfo.code + (makerInfo.owner ? '（持ち主：' + makerInfo.owner + '）' : ''), inline: false });
+  }
+  return { cls, fields };
 }
 
+async function resolveJanMakerInfo(jan, result, cache) {
+  const code = makerCodeOf(jan);
+  if (!code) return null;
+  if (result?.maker && result.maker !== '不明') return { code, owner: result.maker };
+  const cacheKey = 'owner:' + code;
+  if (cache && typeof cache[cacheKey] === 'string') return { code, owner: cache[cacheKey] };
+  const owner = await fetchMakerOwner(code, config.braveSearchApiKey).catch(() => '');
+  if (owner && cache) {
+    cache[cacheKey] = owner;
+    await saveJanCache(config.janCachePath, cache).catch(() => {});
+  }
+  return { code, owner };
+}
 async function handleJanPrintButton(interaction) {
   const jan = interaction.customId.slice('jan:print:'.length);
   const flags = MessageFlags.Ephemeral | MessageFlags.SuppressNotifications;
