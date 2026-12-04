@@ -566,26 +566,23 @@ const ndlHits = await fetchNdlIsbnJan(jan, fetchTextFn).catch(() => []);
 result = buildResult(jan, ndlHits, '国立国会図書館');
 }
 }
-if (!result && yahooAppId) {
-const hits = await fetchYahooJan(jan, yahooAppId, fetchJsonFn).catch(() => []);
-result = buildResult(jan, hits, 'Yahoo!ショッピング');
-}
-if (!result && rakutenAppId) {
-const hits = await fetchRakutenJan(jan, rakutenAppId, fetchJsonFn).catch(() => []);
-result = buildResult(jan, hits, '楽天市場');
-}
-if (!result && braveToken) {
-const hits = await fetchBraveJan(jan, braveToken, fetchJsonFn).catch(() => []);
-result = buildResult(jan, hits, 'Brave検索');
-}
 if (!result) {
-const hits = await fetchOpenFactsJan(jan, fetchJsonFn).catch(() => []);
-result = buildResult(jan, hits, 'Open Food Facts');
-}
+// All product sources run in parallel; the winner is picked by the
+// established priority Yahoo > Rakuten > Brave > Open Food Facts.
+const [yahooHits, rakutenHits, braveHits, offHits] = await Promise.all([
+yahooAppId ? fetchYahooJan(jan, yahooAppId, fetchJsonFn).catch(() => []) : [],
+rakutenAppId ? fetchRakutenJan(jan, rakutenAppId, fetchJsonFn).catch(() => []) : [],
+braveToken ? fetchBraveJan(jan, braveToken, fetchJsonFn).catch(() => []) : [],
+fetchOpenFactsJan(jan, fetchJsonFn).catch(() => [])
+]);
+result = buildResult(jan, yahooHits, 'Yahoo!ショッピング')
+?? buildResult(jan, rakutenHits, '楽天市場')
+?? buildResult(jan, braveHits, 'Brave検索')
+?? buildResult(jan, offHits, 'Open Food Facts');
 if (result && result.maker === '不明') {
-const hits = await fetchOpenFactsJan(jan, fetchJsonFn).catch(() => []);
-const brand = hits.find((hit) => hit.brand)?.brand ?? '';
+const brand = offHits.find((hit) => hit.brand)?.brand ?? '';
 if (brand) result = { ...result, maker: brand };
+}
 }
 if (result && cache) cache[jan] = result;
 return result;
