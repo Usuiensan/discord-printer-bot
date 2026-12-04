@@ -90,3 +90,12 @@ test('UPC in-store codes (12 digits) decode the embedded price', async () => {
   const fail = async () => { throw new Error('sources must not be called'); };
   assert.equal(await lookupJan('220885602131', { yahooAppId: 'x', braveToken: 'x', fetchJsonFn: fail, fetchTextFn: fail }), null);
 });
+
+test('book second codes (192) decode classification and price', async () => {
+  const { classifyJanCode, decodeBookCode, lookupJan } = await import('../src/janLookup.js');
+  assert.equal(classifyJanCode('1920282012807').kind, '書籍コード（2段目）');
+  assert.deepEqual(decodeBookCode('1920282012807'), { classification: 'C0282', price: 1280 });
+  assert.equal(decodeBookCode('9784072966969'), null);
+  const fail = async () => { throw new Error('sources must not be called'); };
+  assert.equal(await lookupJan('1920282012807', { yahooAppId: 'x', braveToken: 'x', fetchJsonFn: fail, fetchTextFn: fail }), null);
+});

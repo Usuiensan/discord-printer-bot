@@ -34,7 +34,7 @@ import { createPrintBatcher } from './printBatcher.js';
 import { isOwnBotMessage } from './messageFilters.js';
 import { withErrorMention, withSilentFlags } from './discordMessageOptions.js';
 import { acknowledgeSlotInteraction, buildSlotMessage, drawSlot } from './slot.js';
-import { buildJanEmbedData, buildJanLabelBytes, classifyJanCode, decodeInstoreCode, expectedCheckDigit, fetchMakerOwner, formatJanReply, isValidJanCheckDigit, loadJanCache, lookupJan, makerCodeOf, parseJanCode, saveJanCache } from './janLookup.js';
+import { buildJanEmbedData, buildJanLabelBytes, classifyJanCode, decodeBookCode, decodeInstoreCode, expectedCheckDigit, fetchMakerOwner, formatJanReply, isValidJanCheckDigit, loadJanCache, lookupJan, makerCodeOf, parseJanCode, saveJanCache } from './janLookup.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SEQUENCE_STATE_PATH = join(__dirname, '..', 'run', 'print-sequence.json');
@@ -1074,6 +1074,11 @@ function buildJanInfoFields(jan, makerInfo = null) {
     { name: 'チェックデジット', value: ok ? '✓ 一致' : '✗ 不一致（末尾は ' + expectedCheckDigit(jan.length === 20 ? jan.slice(0, 13) : jan) + ' が正しい）', inline: true },
     { name: 'コード種別', value: cls.kind, inline: true }
   ];
+  const book = decodeBookCode(jan);
+  if (book) {
+    fields.push({ name: '書籍分類', value: book.classification, inline: true });
+    fields.push({ name: '本体価格', value: '約' + book.price.toLocaleString('ja-JP') + '円', inline: true });
+  }
   const decoded = decodeInstoreCode(jan);
   if (decoded?.isDiscountLabel) {
     fields.push({ name: '値引き内容（推定）', value: '元の価格 約' + decoded.basePrice.toLocaleString('ja-JP') + '円 → ' + decoded.discountRate + '%引きで 約' + decoded.finalPrice.toLocaleString('ja-JP') + '円（税抜きか税込かはバーコードからは分かりません）', inline: false });
@@ -1094,7 +1099,7 @@ function gs1LinkButton(jan) {
 }
 
 async function resolveJanMakerInfo(jan, result, cache) {
-  if (jan.length === 20 || classifyJanCode(jan).kind.includes('インストア')) return null;
+  if (jan.length === 20 || jan.startsWith('192') || classifyJanCode(jan).kind.includes('インストア')) return null;
   const code = makerCodeOf(jan);
   if (!code) return null;
   if (result?.maker && result.maker !== '不明') return { code, owner: result.maker };
