@@ -23,7 +23,7 @@ const digits = String(text?? '')
 .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
 .replace(/[\s\-‐ー]/g, '');
 if (!/^\d+$/.test(digits)) return null;
-if (digits.length!== 8 && digits.length!== 13) return null;
+if (digits.length!== 8 && digits.length!== 13 && digits.length!== 20) return null;
 return digits;
 }
 
@@ -98,6 +98,11 @@ return parseMakerOwnerResults(json);
 
 export function classifyJanCode(jan) {
 const code = String(jan ?? '');
+if (code.length === 20) {
+const head = classifyJanCode(code.slice(0, 13));
+if (head.kind.includes('インストア')) return { kind: '値引きコード（上貼りシール）', detail: '多分、元のインストアコードに割引率を組み合わせた値引きラベルのコードです。埋め込み価格と割引率を読み解きます。' };
+return { kind: '20桁コード', detail: '' };
+}
 if (code.length === 13) {
 const p3 = code.slice(0, 3);
 const n2 = Number(code.slice(0, 2));
@@ -126,7 +131,28 @@ return { kind: '不明', detail: '' };
 export function parseJanCode(text) {
 const jan = normalizeJanInput(text);
 if (!jan) return null;
+if (jan.length === 20) return { jan, checkDigitOk: isValidJanCheckDigit(jan.slice(0, 13)) };
 return { jan, checkDigitOk: isValidJanCheckDigit(jan)};
+}
+
+// In-store (NON-PLU) codes embed a price in digits 9-12. The 20-digit
+// discount-label form appends a separator digit, a 5-digit block whose
+// value is the discount rate (00040 = 40 percent off), and a final digit.
+export function decodeInstoreCode(jan) {
+const code = String(jan ?? '');
+if (code.length === 20) {
+const head = code.slice(0, 13);
+if (!classifyJanCode(head).kind.includes('インストア')) return null;
+const basePrice = Number(head.slice(8, 12));
+const rate = Number(code.slice(14, 19));
+if (!basePrice || !rate || rate >= 100) return null;
+return { isDiscountLabel: true, basePrice, discountRate: rate, finalPrice: Math.round(basePrice * (100 - rate) / 100) };
+}
+if (code.length !== 13) return null;
+if (!classifyJanCode(code).kind.includes('インストア')) return null;
+const price = Number(code.slice(8, 12));
+if (!price) return null;
+return { price };
 }
 
 export function toFullWidth(text) {
@@ -525,6 +551,7 @@ const isdnResult = buildResult(jan, hits, '同人誌DB（ISDN）');
 if (isdnResult && cache) cache[jan] = isdnResult;
 return isdnResult;
 }
+if (jan.length === 20 || classifyJanCode(jan).kind.includes('インストア')) return null;
 if (jan.startsWith('978') || jan.startsWith('979')) {
 const hits = await fetchOpenBdJan(jan, fetchJsonFn).catch(() => []);
 result = buildResult(jan, hits, 'openBD（書誌情報）');
@@ -619,7 +646,9 @@ if (result.maker && result.maker !== '不明') printer.line('販売・製造：'
 printer.line('小売価格：' + priceText(result));
 printer.line('JAN ' + result.jan);
 printer.feed(1);
+if (result.jan.length === 13 || result.jan.length === 8) {
 printer.barcode(result.jan.length === 13 ? 'jan13' : 'jan8', result.jan, { height: 80, hri: 'below' });
+}
 printer.feed(2);
 printer.cut('partial');
 return printer.build();

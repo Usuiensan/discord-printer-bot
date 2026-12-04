@@ -56,3 +56,28 @@ test('ISBN falls back to the National Diet Library when openBD misses', async ()
   assert.equal(result.maker, 'NDL出版');
   assert.equal(result.source, '国立国会図書館');
 });
+
+test('in-store codes decode the embedded price from digits 9-12', async () => {
+  const { decodeInstoreCode, classifyJanCode, parseJanCode } = await import('../src/janLookup.js');
+  assert.deepEqual(decodeInstoreCode('0283125701780'), { price: 178 });
+  assert.deepEqual(decodeInstoreCode('0240099307998'), { price: 799 });
+  assert.equal(decodeInstoreCode('4901234567890'), null);
+  assert.equal(classifyJanCode('0283125701780').kind, 'インストアコード');
+  assert.deepEqual(parseJanCode('0283125701780'), { jan: '0283125701780', checkDigitOk: true });
+});
+
+test('20-digit discount label codes decode base price and rate', async () => {
+  const { decodeInstoreCode, classifyJanCode, parseJanCode } = await import('../src/janLookup.js');
+  assert.equal(classifyJanCode('02321284036581000409').kind, '値引きコード（上貼りシール）');
+  assert.deepEqual(parseJanCode('02321284036581000409'), { jan: '02321284036581000409', checkDigitOk: true });
+  assert.deepEqual(decodeInstoreCode('02321284036581000409'), {
+    isDiscountLabel: true, basePrice: 365, discountRate: 40, finalPrice: 219
+  });
+});
+
+test('in-store and discount codes never hit shopping sources', async () => {
+  const { lookupJan } = await import('../src/janLookup.js');
+  const fail = async () => { throw new Error('sources must not be called'); };
+  assert.equal(await lookupJan('0283125701780', { yahooAppId: 'x', braveToken: 'x', fetchJsonFn: fail, fetchTextFn: fail }), null);
+  assert.equal(await lookupJan('02321284036581000409', { yahooAppId: 'x', braveToken: 'x', fetchJsonFn: fail, fetchTextFn: fail }), null);
+});
