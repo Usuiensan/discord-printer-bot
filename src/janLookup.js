@@ -77,6 +77,34 @@ return segment;
 return '';
 }
 
+const BRAVE_COOLDOWN_MS = 30 * 60 * 1000;
+let braveCooldownUntil = 0;
+export function braveCooldownRemainingMs(now = Date.now()) {
+return Math.max(0, braveCooldownUntil - now);
+}
+function noteBraveError(error) {
+if (/HTTP (402|403|429)/.test(String(error?.message ?? error))) {
+braveCooldownUntil = Date.now() + BRAVE_COOLDOWN_MS;
+}
+}
+async function fetchBraveSearch(url, token, fetchJsonFn) {
+if (braveCooldownRemainingMs() > 0) throw new Error('brave cooling down after a quota/rate failure');
+try {
+return fetchJsonFn
+? await fetchJsonFn(url.toString())
+: await fetch(url, {
+headers: { Accept: 'application/json', 'X-Subscription-Token': token },
+signal: AbortSignal.timeout(8000)
+}).then(async (response) => {
+if (!response.ok) throw new Error('HTTP ' + response.status + ' for api.search.brave.com');
+return response.json();
+});
+} catch (error) {
+noteBraveError(error);
+throw error;
+}
+}
+
 export async function fetchMakerOwner(makerCode, token, fetchJsonFn = null) {
 if (!makerCode ||!token) return '';
 const url = new URL('https://api.search.brave.com/res/v1/web/search');
@@ -84,15 +112,7 @@ url.searchParams.set('q', 'メーカーコード ' + makerCode);
 url.searchParams.set('country', 'JP');
 url.searchParams.set('search_lang', 'ja');
 url.searchParams.set('count', '8');
-const json = fetchJsonFn
-? await fetchJsonFn(url.toString())
-: await fetch(url, {
-headers: { Accept: 'application/json', 'X-Subscription-Token': token},
-signal: AbortSignal.timeout(8000)
-}).then(async (response) => {
-if (!response.ok) throw new Error('HTTP ' + response.status + ' for api.search.brave.com');
-return response.json();
-});
+const json = await fetchBraveSearch(url, token, fetchJsonFn);
 return parseMakerOwnerResults(json);
 }
 
@@ -380,15 +400,7 @@ url.searchParams.set('q', jan);
 url.searchParams.set('country', 'JP');
 url.searchParams.set('search_lang', 'ja');
 url.searchParams.set('count', '10');
-const json = fetchJsonFn
-? await fetchJsonFn(url.toString())
-: await fetch(url, {
-headers: { Accept: 'application/json', 'X-Subscription-Token': token },
-signal: AbortSignal.timeout(8000)
-}).then(async (response) => {
-if (!response.ok) throw new Error('HTTP ' + response.status + ' for api.search.brave.com');
-return response.json();
-});
+const json = await fetchBraveSearch(url, token, fetchJsonFn);
 return parseBraveResults(json, jan);
 }
 
