@@ -422,6 +422,35 @@ await mkdir(dirname(cachePath), { recursive: true});
 await writeFile(cachePath, `${JSON.stringify(cache, null, 2)}\n`, 'utf8');
 }
 
+// Open Food Facts family (food / products / beauty): free public API, no key.
+// Returns at most one hit; prices are not available from this source.
+export async function fetchOpenFactsJan(jan, fetchJsonFn = null) {
+const hosts = ['world.openfoodfacts.org', 'world.openproductsfacts.org', 'world.openbeautyfacts.org'];
+for (const host of hosts) {
+const url = 'https://' + host + '/api/v2/product/' + jan + '.json';
+const json = fetchJsonFn
+? await fetchJsonFn(url).catch(() => null)
+: await fetch(url, {
+headers: { Accept: 'application/json', 'User-Agent': 'discord-printer-bot-jan/1.0 (personal use)' },
+signal: AbortSignal.timeout(8000)
+}).then(async (response) => (response.ok ? response.json() : null)).catch(() => null);
+const product = json?.status === 1 ? json.product : null;
+if (!product) continue;
+const name = String(product.product_name_ja || product.product_name || '').trim();
+if (!name) continue;
+const brand = String(product.brand_owner || product.brands || '').split(',')[0].trim();
+return [{
+name,
+price: NaN,
+brand,
+productBrand: String(product.brands || '').split(',')[0].trim(),
+imageUrl: String(product.image_front_url || product.image_url || ''),
+url: 'https://' + host + '/product/' + jan
+}];
+}
+return [];
+}
+
 export async function lookupJan(jan, options = {}) {
 const { yahooAppId = '', rakutenAppId = '', braveToken = '', cache = null, fetchJsonFn} = options;
 if (cache && cache[jan]) return {...cache[jan], fromCache: true};
@@ -438,6 +467,15 @@ result = buildResult(jan, hits, '楽天市場');
 if (!result && braveToken) {
 const hits = await fetchBraveJan(jan, braveToken, fetchJsonFn).catch(() => []);
 result = buildResult(jan, hits, 'Brave検索');
+}
+if (!result) {
+const hits = await fetchOpenFactsJan(jan, fetchJsonFn).catch(() => []);
+result = buildResult(jan, hits, 'Open Food Facts');
+}
+if (result && result.maker === '不明') {
+const hits = await fetchOpenFactsJan(jan, fetchJsonFn).catch(() => []);
+const brand = hits.find((hit) => hit.brand)?.brand ?? '';
+if (brand) result = { ...result, maker: brand };
 }
 if (result && cache) cache[jan] = result;
 return result;

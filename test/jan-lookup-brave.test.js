@@ -56,3 +56,17 @@ test('maker is guessed from the leading token when the source has no brand', asy
   }], 'Brave検索');
   assert.equal(result.maker, '明治');
 });
+
+test('open food facts is the final fallback and fills the maker', async () => {
+  const { lookupJan } = await import('../src/janLookup.js');
+  const result = await lookupJan('4902777238333', {
+    fetchJsonFn: async (url) => {
+      if (url.includes('openfoodfacts')) {
+        return { status: 1, product: { product_name_ja: '果汁グミ ゴールドキウイ', brands: 'Meiji', image_front_url: 'https://example.jp/x.jpg' } };
+      }
+      throw new Error('no key configured sources must not be called: ' + url);
+    }
+  });
+  assert.equal(result.source, 'Open Food Facts');
+  assert.equal(result.maker, 'Meiji');
+});

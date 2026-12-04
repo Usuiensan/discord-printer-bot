@@ -102,10 +102,6 @@ async function handleJanLookupMessage(message) {
     await message.reply(withSilentFlags({ embeds: [embed], allowedMentions: { parse: [] } })).catch(() => {});
     return;
   }
-  if (!config.yahooAppId && !config.rakutenAppId && !config.braveSearchApiKey) {
-    await replySilent('JAN検索APIが未設定です（YAHOO_APP_ID / RAKUTEN_APP_ID / BRAVE_SEARCH_API_KEY）。');
-    return;
-  }
   const cache = await ensureJanCache();
   const wasCached = Boolean(cache[parsed.jan]);
   const result = await lookupJan(parsed.jan, {
