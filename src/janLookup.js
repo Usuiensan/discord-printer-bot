@@ -1,5 +1,6 @@
 import { readFile, writeFile, mkdir} from 'node:fs/promises';
-import { dirname} from 'node:path';
+import { dirname } from 'node:path';
+import { EscPosBuilder } from './escpos.js';
 
 // JAN (EAN) lookup: Yahoo! Shopping API v3 (jan_code direct search) as the
 // primary source, Rakuten Ichiba API (keyword=JAN, caption-verified) as a
@@ -155,7 +156,9 @@ return {
 name: String(hit.name?? ''),
 price: Number(hit.price),
 brand: maker,
-productBrand: String(hit.brand?.name?? '')
+productBrand: String(hit.brand?.name ?? ''),
+imageUrl: String(hit.image?.medium ?? hit.image?.small ?? ''),
+url: String(hit.url ?? '')
 };
 })
 .filter((hit) => hit.name);
@@ -170,7 +173,9 @@ return items
 name: String(item.itemName?? ''),
 price: Number(item.itemPrice),
 brand: '',
-productBrand: ''
+productBrand: '',
+imageUrl: String(item.mediumImageUrls?.[0]?.imageUrl ?? item.smallImageUrls?.[0]?.imageUrl ?? '').replace('_ex=128x128', '_ex=300x300'),
+url: String(item.itemUrl ?? '')
 }))
 .filter((hit) => hit.name);
 }
@@ -217,6 +222,8 @@ shortName: shortenProductName(representative.name, [brand]),
 maker: brand || '不明',
 price,
 source,
+imageUrl: representative.imageUrl || hits.find((hit) => hit.imageUrl)?.imageUrl || '',
+url: representative.url || '',
 foundAt: new Date().toISOString()
 };
 }
@@ -251,6 +258,59 @@ result = buildResult(jan, hits, '楽天市場');
 }
 if (result && cache) cache[jan] = result;
 return result;
+}
+
+export function priceText(result) {
+if (!result?.price) return '不明（価格情報なし）';
+const price = result.price;
+const range = price.min.toLocaleString('ja-JP') + '〜' + price.max.toLocaleString('ja-JP') + '円';
+if (price.singleOnly) {
+return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' 単品' + price.count + '件の中央値（' + range + '）';
+}
+if (price.unitPrice) {
+return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.packCount + '本ケース' + price.count + '件の中央値（1本あたり約' + price.unitPrice.toLocaleString('ja-JP') + '円）';
+}
+return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.count + '件の中央値（' + range + '）';
+}
+
+export function buildJanEmbedData(result) {
+if (!result) return null;
+return {
+title: result.shortName,
+description: result.name && result.name !== result.shortName ? result.name : null,
+fields: [
+{ name: 'JAN', value: result.jan, inline: true },
+{ name: '販売・製造', value: result.maker, inline: true },
+{ name: '小売価格', value: priceText(result), inline: false }
+],
+imageUrl: result.imageUrl || '',
+url: result.url || '',
+footer: result.source + ' / ボタンで商品ラベル（情報＋写真＋バーコード）を印刷できます'
+};
+}
+
+export async function buildJanLabelBytes(result, imageBuffer = null, widthDots = 576) {
+const printer = new EscPosBuilder({ widthDots });
+printer.initialize();
+printer.align('center');
+if (imageBuffer) {
+await printer.image(imageBuffer, { maxWidth: 360, dither: 'ordered' });
+printer.feed(1);
+}
+printer.align('left');
+printer.bold(true);
+printer.size(2, 2);
+printer.line(result.shortName);
+printer.size(1, 1);
+printer.bold(false);
+printer.line('販売・製造：' + result.maker);
+printer.line('小売価格：' + priceText(result));
+printer.line('JAN ' + result.jan);
+printer.feed(1);
+printer.barcode(result.jan.length === 13 ? 'jan13' : 'jan8', result.jan, { height: 80, hri: 'below' });
+printer.feed(2);
+printer.cut('partial');
+return printer.build();
 }
 
 export function formatJanReply(result) {
