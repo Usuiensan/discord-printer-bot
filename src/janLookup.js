@@ -324,6 +324,20 @@ const json = await fetchJsonFn(url.toString());
 return parseRakutenHits(json, jan);
 }
 
+// Fallback maker guess: many Japanese product names start with the maker
+// name (e.g. "明治 果汁グミ...", "キユーピー マヨネーズ..."). Used only when
+// the source provides no brand (Brave search results, some Rakuten items).
+export function guessMakerFromName(name) {
+const parts = String(name ?? '').split(/[\s　]/).filter(Boolean);
+if (parts.length < 2) return '';
+const first = parts[0];
+if (first.length < 2 || first.length > 12) return '';
+if (/[0-9０-９]/.test(first)) return '';
+if (/(円|本|個|枚|袋|箱|ケース|パック|セット|限定|新発売|送料|税込|税別)/.test(first)) return '';
+if (!/^[ァ-ヶー・A-Za-zＡ-Ｚａ-ｚ一-龥＆&]+$/.test(first)) return '';
+return first;
+}
+
 export function buildResult(jan, hits, source) {
 if (!hits || hits.length === 0) return null;
 const price = summarizePrices(hits);
@@ -339,7 +353,7 @@ return {
 jan,
 name: representative.name,
 shortName: shortenProductName(representative.name, [brand]),
-maker: brand || '不明',
+maker: brand || guessMakerFromName(representative.name) || '不明',
 price,
 source,
 imageUrl: representative.imageUrl || hits.find((hit) => hit.imageUrl)?.imageUrl || '',
