@@ -180,6 +180,24 @@ url: String(item.itemUrl ?? '')
 .filter((hit) => hit.name);
 }
 
+export function createThrottle(minIntervalMs) {
+let queue = Promise.resolve();
+let lastStartedAt = 0;
+return function waitSlot() {
+const run = queue.then(async () => {
+const wait = Math.max(0, lastStartedAt + minIntervalMs - Date.now());
+if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+lastStartedAt = Date.now();
+});
+queue = run.catch(() => {});
+return run;
+};
+}
+
+// Yahoo! and Rakuten both cap usage at 1 query/second per application ID.
+const waitYahooSlot = createThrottle(1000);
+const waitRakutenSlot = createThrottle(1000);
+
 async function fetchJson(url, timeoutMs = 8000) {
 const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs)});
 if (!response.ok) throw new Error(`HTTP ${response.status} for ${new URL(url).hostname}`);
@@ -187,6 +205,7 @@ return response.json();
 }
 
 export async function fetchYahooJan(jan, appId, fetchJsonFn = fetchJson) {
+await waitYahooSlot();
 const url = new URL('https://shopping.yahooapis.jp/ShoppingWebService/V3/itemSearch');
 url.searchParams.set('appid', appId);
 url.searchParams.set('jan_code', jan);
@@ -196,6 +215,7 @@ return parseYahooHits(json, jan);
 }
 
 export async function fetchRakutenJan(jan, appId, fetchJsonFn = fetchJson) {
+await waitRakutenSlot();
 const url = new URL('https://app.rakuten.co.jp/services/api/IchibaItem/Search/20220601');
 url.searchParams.set('applicationId', appId);
 url.searchParams.set('keyword', jan);
