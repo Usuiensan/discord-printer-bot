@@ -104,3 +104,10 @@ test('lookup returns null when no source is configured or nothing hits', async (
   const fetchJsonFn = async () => ({ hits: [] });
   assert.equal(await lookupJan('4987035348702', { yahooAppId: 'dummy', fetchJsonFn }), null);
 });
+
+test('bracketed condition tags are stripped from product names', () => {
+  assert.equal(
+    shortenProductName('【中古】 【美品】 ソニー α9 III ボディ [ILCE-9M3]', ''),
+    'ソニーα９ＩＩＩボディ'
+  );
+});
