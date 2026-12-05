@@ -240,7 +240,7 @@ if (variant) cleaned = cleaned.split(variant).join(' ');
 }
 }
 cleaned = cleaned
-.replace(/]*】/g, ' ')
+.replace(/【[^】]*】/g, ' ')
 .replace(/\[[^\]]*\]/g, ' ')
 .replace(/（[^）]*×[^）]*）/g, ' ')
 .replace(/\([^)]*×[^)]*\)/g, ' ')
