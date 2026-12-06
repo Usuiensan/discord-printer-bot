@@ -151,6 +151,7 @@ async function processJanLookup(message, parsed) {
     geminiApiKey: config.geminiApiKey,
     geminiModel: config.geminiModel,
     upcItemDbEnabled: config.upcItemDbEnabled,
+    aeonEnabled: true,
     cache
   }).catch((error) => {
     console.error(`JAN lookup failed for ${parsed.jan}:`, error);
@@ -1162,6 +1163,7 @@ async function handleJanPrintButton(interaction) {
         geminiApiKey: config.geminiApiKey,
         geminiModel: config.geminiModel,
         upcItemDbEnabled: config.upcItemDbEnabled,
+        aeonEnabled: true,
         cache
       });
       if (result && !result.doNotCache) await saveJanCache(config.janCachePath, cache).catch(() => {});
