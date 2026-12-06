@@ -72,7 +72,7 @@ test('20-digit discount label codes decode base price and rate', async () => {
   assert.equal(classifyJanCode('02321284036581000409').kind, '値引きコード（上貼りシール）');
   assert.deepEqual(parseJanCode('02321284036581000409'), { jan: '02321284036581000409', checkDigitOk: true });
   assert.deepEqual(decodeInstoreCode('02321284036581000409'), {
-    isDiscountLabel: true, basePrice: 365, discountRate: 40, finalPrice: 219
+    isDiscountLabel: true, baseJan: '0232128403658', basePrice: 365, discountRate: 40, finalPrice: 219
   });
 });
 
@@ -119,4 +119,25 @@ test('magazine codes with a price add-on (18 digits) decode the price', async ()
   assert.deepEqual(decodeMagazineCode('491029931055000600'), {
     magazineCode: '29931', issue: '05', year: 2025, format: '旧体系', price: 600
   });
+});
+
+test('discount stickers over a normal JAN decode the rate and search the base JAN', async () => {
+  const { classifyJanCode, decodeInstoreCode, lookupJan } = await import('../src/janLookup.js');
+  assert.equal(classifyJanCode('45168688822081000500').kind, '値引きコード（上貼りシール）');
+  assert.deepEqual(decodeInstoreCode('45168688822081000500'), {
+    isDiscountLabel: true, baseJan: '4516868882208', basePrice: null, discountRate: 50, finalPrice: null
+  });
+  const result = await lookupJan('45168688822081000500', {
+    yahooAppId: 'y',
+    fetchJsonFn: async (url) => {
+      if (url.includes('yahooapis')) {
+        const jan = new URL(url).searchParams.get('jan_code');
+        assert.equal(jan, '4516868882208');
+        return { hits: [{ name: 'テスト食品 100g', price: 400, janCode: jan, brand: { name: 'テスト' } }] };
+      }
+      return { status: 0 };
+    }
+  });
+  assert.equal(result.jan, '4516868882208');
+  assert.equal(result.source, 'Yahoo!ショッピング');
 });
