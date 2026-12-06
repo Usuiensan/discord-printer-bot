@@ -40,6 +40,14 @@ function optionalEnv(name, fallback) {
   return value || fallback;
 }
 
+function portEnv(name, fallback) {
+  const value = intEnv(name, fallback);
+  if (value > 65535) {
+    throw new Error(`${name} must be between 1 and 65535.`);
+  }
+  return value;
+}
+
 function enumEnv(name, fallback, allowed) {
   const value = optionalEnv(name, fallback).toLowerCase();
   if (!allowed.includes(value)) {
@@ -73,8 +81,16 @@ const urlQrMode = process.env.URL_QR_MODE?.trim()
   : (boolEnv('PRINT_URL_QR', false) ? 'auto' : 'manual');
 
 const printerBackend = process.env.PRINTER_BACKEND?.trim()
-  ? enumEnv('PRINTER_BACKEND', 'windows', ['windows', 'bridge', 'linux-usb'])
+  ? enumEnv('PRINTER_BACKEND', 'windows', ['windows', 'bridge', 'linux-usb', 'network', 'epos'])
   : (optionalEnv('PRINT_BRIDGE_URL', '') ? 'bridge' : 'windows');
+const networkPrinterHost = optionalEnv('NETWORK_PRINTER_HOST', '');
+const eposPrinterHost = optionalEnv('EPOS_PRINTER_HOST', networkPrinterHost);
+if (printerBackend === 'network' && !networkPrinterHost) {
+  throw new Error('Missing required environment variable: NETWORK_PRINTER_HOST');
+}
+if (printerBackend === 'epos' && !eposPrinterHost) {
+  throw new Error('Missing required environment variable: EPOS_PRINTER_HOST or NETWORK_PRINTER_HOST');
+}
 const discordChannelIds = discordChannelIdsEnv();
 
 export const config = {
@@ -83,10 +99,13 @@ export const config = {
   channelId: discordChannelIds[0],
   channelIds: discordChannelIds,
   printerMonitorChannelId: optionalEnv('PRINTER_MONITOR_CHANNEL_ID', discordChannelIds[0]),
-  printerName: printerBackend === 'linux-usb' ? optionalEnv('PRINTER_NAME', '') : requireEnv('PRINTER_NAME'),
+  printerName: ['linux-usb', 'network', 'epos'].includes(printerBackend)
+    ? optionalEnv('PRINTER_NAME', '')
+    : requireEnv('PRINTER_NAME'),
   printerBackend,
   printBridgeUrl: optionalEnv('PRINT_BRIDGE_URL', ''),
   printBridgeToken: optionalEnv('PRINT_BRIDGE_TOKEN', ''),
+  printBridgeStatusTimeoutMs: intEnv('PRINT_BRIDGE_STATUS_TIMEOUT_MS', 5000),
   printServerEnabled: boolEnv('PRINT_SERVER_ENABLED', false),
   printServerHost: optionalEnv('PRINT_SERVER_HOST', '127.0.0.1'),
   printServerPort: intEnv('PRINT_SERVER_PORT', 8787),
@@ -94,6 +113,17 @@ export const config = {
   linuxPrinterDevice: optionalEnv('LINUX_PRINTER_DEVICE', '/dev/usb/lp0'),
   linuxStatusEnabled: boolEnv('LINUX_STATUS_ENABLED', true),
   linuxStatusTimeoutMs: intEnv('LINUX_STATUS_TIMEOUT_MS', 1000),
+  networkPrinterHost,
+  networkPrinterPort: portEnv('NETWORK_PRINTER_PORT', 9100),
+  networkPrinterTimeoutMs: intEnv('NETWORK_PRINTER_TIMEOUT_MS', 5000),
+  networkStatusEnabled: boolEnv('NETWORK_STATUS_ENABLED', true),
+  networkStatusTimeoutMs: intEnv('NETWORK_STATUS_TIMEOUT_MS', 1000),
+  eposPrinterHost,
+  eposHttpPort: portEnv('EPOS_HTTP_PORT', 80),
+  eposDeviceId: optionalEnv('EPOS_DEVICE_ID', 'local_printer'),
+  eposTimeoutMs: intEnv('EPOS_TIMEOUT_MS', 10000),
+  eposHttpTimeoutMs: intEnv('EPOS_HTTP_TIMEOUT_MS', 15000),
+  eposStatusEnabled: boolEnv('EPOS_STATUS_ENABLED', true),
   printRetryAttempts: intEnv('PRINT_RETRY_ATTEMPTS', 8),
   printRetryDelayMs: intEnv('PRINT_RETRY_DELAY_MS', 1500),
   printerMonitorEnabled: boolEnv('PRINTER_MONITOR_ENABLED', true),
