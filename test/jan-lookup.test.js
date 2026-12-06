@@ -7,6 +7,7 @@ import {
   isValidJanCheckDigit,
   lookupJan,
   parseJanCode,
+  parseJanCodes,
   parseRakutenHits,
   parseYahooHits,
   shortenProductName,
@@ -19,6 +20,19 @@ test('parses JAN input with full-width digits, spaces and hyphens', () => {
   assert.equal(parseJanCode('hello'), null);
   assert.equal(parseJanCode('12345'), null);
   assert.equal(parseJanCode('4987035348703')?.checkDigitOk, false);
+});
+
+test('parses multiple JAN codes, one per line', () => {
+  assert.deepEqual(
+    parseJanCodes('4987035348702\n4901002-004514\n\n４９０２７７７２３８３３３'),
+    [
+      { jan: '4987035348702', checkDigitOk: true },
+      { jan: '4901002004514', checkDigitOk: true },
+      { jan: '4902777238333', checkDigitOk: true }
+    ]
+  );
+  assert.deepEqual(parseJanCodes('4987035348702\nhello'), []);
+  assert.deepEqual(parseJanCodes(''), []);
 });
 
 test('validates EAN-8 check digits', () => {
