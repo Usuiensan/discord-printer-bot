@@ -201,6 +201,11 @@ const country = gs1Country(code);
 return { kind: country ? 'EAN（' + country + '）' : 'EAN（海外等）', detail: country ? country + 'のGS1事業者が登録した商品コードです。' : '日本のJAN（45/49始まり）以外の国・地域で登録された商品コードの可能性があります。' };
 }
 if (code.length === 12) {
+// A 12-digit code starting with the Japanese 45/49 allocation is far
+// more likely a JAN-13 that lost a digit (or a typo) than a UPC
+// in-store code: prefixing 0 would turn 49... into the 04 in-store
+// range and invent an embedded price.
+if (code.startsWith('45') || code.startsWith('49')) return { kind: '12桁コード（JAN-13の桁落ち？）', detail: '45/49始まりの12桁です。日本のJAN-13から1桁落ちているか、打ち間違いの可能性があります。元の13桁を確認してください。' };
 const inner = classifyJanCode('0' + code);
 if (inner.kind.includes('インストア')) return { kind: 'インストアコード（UPC）', detail: '多分、UPC形式（12桁）のインストアコードです。価格が数字の中に埋め込まれている形式で、メーカー商品ではないため商品名は引けません。' };
 return { kind: 'UPC-A（海外商品）', detail: '北米の商品コード（UPC-A）の可能性があります。' };
@@ -261,6 +266,10 @@ return { classification: 'C' + code.slice(3, 7), price };
 
 export function decodeInstoreCode(jan) {
 const code = String(jan ?? '');
+// A failed check digit means some digit is wrong, so any embedded
+// price read from the digits would be a guess presented as fact.
+const checkTarget = code.length === 20 ? code.slice(0, 13) : code;
+if ((code.length === 12 || code.length === 13 || code.length === 20) && !isValidJanCheckDigit(checkTarget)) return null;
 if (code.length === 20) {
 const head = code.slice(0, 13);
 const headKind = classifyJanCode(head).kind;
@@ -276,7 +285,12 @@ return { isDiscountLabel: true, baseJan: head, basePrice: null, discountRate: ra
 }
 return null;
 }
-if (code.length === 12) return decodeInstoreCode('0' + code);
+if (code.length === 12) {
+// 45/49-leading 12-digit codes classify as JAN-13 digit-drop
+// candidates, so never read an embedded price out of them.
+if (!classifyJanCode(code).kind.includes('インストア')) return null;
+return decodeInstoreCode('0' + code);
+}
 if (code.length !== 13) return null;
 if (!classifyJanCode(code).kind.includes('インストア')) return null;
 const price = Number(code.slice(8, 12));

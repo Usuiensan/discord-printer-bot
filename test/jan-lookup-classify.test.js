@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { classifyJanCode, expectedCheckDigit, isValidJanCheckDigit } from '../src/janLookup.js';
+import { classifyJanCode, decodeInstoreCode, expectedCheckDigit, isOverseasEan, isValidJanCheckDigit } from '../src/janLookup.js';
 
 test('expected check digit matches the EAN formula', () => {
   assert.equal(expectedCheckDigit('4987035348702'), 2);
@@ -33,4 +33,29 @@ test('classifies publication codes', () => {
 
 test('classifies overseas EAN', () => {
   assert.equal(classifyJanCode('3012345678901').kind, 'EAN（フランス）');
+});
+
+test('12-digit 45/49 codes are JAN-13 digit-drop candidates, not UPC in-store', () => {
+  // 4990583 is a real Japanese maker code; this 12-digit input is a
+  // JAN-13 that lost a digit, and its check digit does not match.
+  const cls = classifyJanCode('499058311173');
+  assert.match(cls.kind, /桁落ち/);
+  assert.doesNotMatch(cls.kind, /インストア/);
+  assert.match(cls.detail, /JAN-13/);
+  assert.equal(expectedCheckDigit('499058311173'), 4);
+  assert.equal(decodeInstoreCode('499058311173'), null);
+  assert.equal(isOverseasEan('499058311173'), false);
+  assert.match(classifyJanCode('451234567890').kind, /桁落ち/);
+  assert.equal(decodeInstoreCode('451234567890'), null);
+  // Even with a matching check digit, no embedded price is invented.
+  assert.equal(isValidJanCheckDigit('499058311174'), true);
+  assert.equal(decodeInstoreCode('499058311174'), null);
+});
+
+test('embedded in-store price is suppressed when the check digit fails', () => {
+  assert.deepEqual(decodeInstoreCode('220885602131'), { price: 213 });
+  assert.equal(decodeInstoreCode('220885602132'), null);
+  assert.deepEqual(decodeInstoreCode('0283125701780'), { price: 178 });
+  assert.equal(decodeInstoreCode('0283125701781'), null);
+  assert.equal(decodeInstoreCode('02321284036591000409'), null);
 });

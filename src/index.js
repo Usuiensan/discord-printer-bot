@@ -1080,7 +1080,7 @@ function buildJanInfoFields(jan, makerInfo = null) {
   const ok = isValidJanCheckDigit(jan.length === 20 || jan.length === 18 ? jan.slice(0, 13) : jan);
   const fields = [
     { name: 'JAN', value: jan, inline: true },
-    { name: 'チェックデジット', value: ok ? '✓ 一致' : '✗ 不一致（末尾は ' + expectedCheckDigit(jan.length === 20 || jan.length === 18 ? jan.slice(0, 13) : jan) + ' が正しい）', inline: true },
+    { name: 'チェックデジット', value: ok ? '✓ 一致' : '✗ 不一致（' + (jan.length === 12 && /^(45|49)/.test(jan) ? '12桁として計算した場合は末尾は ' + expectedCheckDigit(jan) : '末尾は ' + expectedCheckDigit(jan.length === 20 || jan.length === 18 ? jan.slice(0, 13) : jan) + ' が正しい') + '）', inline: true },
     { name: 'コード種別', value: cls.kind, inline: true }
   ];
   const country = gs1Country(jan);
