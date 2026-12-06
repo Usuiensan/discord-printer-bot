@@ -183,3 +183,15 @@ test('foreign-language Brave title is not adopted for a Japanese JAN', () => {
   }] } };
   assert.deepEqual(parseBraveResults(json, '4932707234944'), []);
 });
+
+test('drug price index joins MEDIS HOT master with SSK price master', async () => {
+  const { buildDrugPriceIndex, findDrugPrice, parseSskDrugMaster, drugPriceText } = await import('../src/drugPrice.js');
+  const sskText = '"0","Y","622521601","26","ヘパリン類似物質外用泡状スプレー０．３％「ニットー」","20","x","33","1","ｇ","1","6.30","0","0","0","0","1","0","0","0","0","0","0","0","0","0","0","6","","20260401","99999999","3339950R1150","011777000","0","ヘパリン類似物質外用泡状スプレー０．３％「ニットー」","0","3339950R1ZZZ","【般】ヘパリン類似物質スプレー０．３％","2","0","0","0"';
+  const medisText = '1252163010101,1252163,01,01,01,,3339950R1150,3339950R1150,622521601,,ヘパリン類似物質外用泡状スプレー０．３％「ニットー」,x,x,１ｇ,包装小,100,Ｇ,1000,Ｇ,外,日東メディック,日東メディック,1,20161130,14987497303285';
+  const index = buildDrugPriceIndex(medisText, parseSskDrugMaster(sskText, new Date(2026, 11, 6)));
+  const byGtin = findDrugPrice(index, { gtin: '14987497303285' });
+  assert.equal(byGtin.price, 6.3);
+  assert.equal(drugPriceText(byGtin), '薬価 6.3円／g');
+  const byName = findDrugPrice(index, { gtin: '04987497303202', name: 'ヘパリン類似物質外用泡状スプレー0.3%「ニットー」' });
+  assert.equal(byName.price, 6.3);
+});
