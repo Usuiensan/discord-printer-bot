@@ -308,12 +308,20 @@ export function fullWidthLength(text) {
 return [...String(text?? '')].length;
 }
 
+export function stripInventoryStatus(name) {
+return String(name ?? '')
+.replace(/(?:目安在庫|在庫状況)\s*[=＝:：]\s*\S+/g, ' ')
+.replace(/在庫\s*[=＝:：]\s*[○◯△▲×✕xX\-－]+/g, ' ')
+.replace(/\s+/g, ' ')
+.trim();
+}
+
 export function shortenProductName(name, brand = '') {
-let cleaned = String(name?? '').normalize('NFKC');
+let cleaned = stripInventoryStatus(name);
 const brands = Array.isArray(brand)? brand: [brand];
 for (const entry of brands) {
 if (!entry) continue;
-for (const variant of [String(entry), String(entry).normalize('NFKC')]) {
+for (const variant of [String(entry), String(entry).normalize('NFKC'), toFullWidth(String(entry).normalize('NFKC'))]) {
 if (variant) cleaned = cleaned.split(variant).join(' ');
 }
 }
@@ -326,13 +334,12 @@ cleaned = cleaned
 for (const phrase of PROMO_PHRASES) {
 cleaned = cleaned.split(phrase).join(' ');
 }
-cleaned = cleaned.replace(/\s*\d+(?:\.\d+)?\s*(?:ml|L|g|kg)?\s*[×xX]\s*\d+\s*(?:本|個|袋|缶|箱|枚|パック)?(?:入り?|セット)?\s*$/i, (match) => {
-const capacity = match.match(/\d+(?:\.\d+)?\s*(?:ml|L|g|kg)/i);
+cleaned = cleaned.replace(/\s*[\d０-９]+(?:[.．][\d０-９]+)?\s*(?:ml|ｍｌ|L|Ｌ|g|ｇ|kg|ｋｇ)?\s*[×xXｘ]\s*[\d０-９]+\s*(?:本|個|袋|缶|箱|枚|パック)?(?:入り?|セット)?\s*$/i, (match) => {
+const capacity = match.match(/[\d０-９]+(?:[.．][\d０-９]+)?\s*(?:ml|ｍｌ|L|Ｌ|g|ｇ|kg|ｋｇ)/i);
 return capacity? ' ' + capacity[0]: ' ';
 });
 cleaned = cleaned.replace(/\s+/g, ' ').trim();
-const compact = cleaned.replace(/ /g, '');
-return toFullWidth(compact);
+return cleaned.replace(/ /g, '');
 }
 
 export function extractPackInfo(name) {
@@ -572,8 +579,8 @@ return a.name.length - b.name.length;
 })[0];
 return {
 jan,
-name: representative.name,
-shortName: shortenProductName(representative.name, [brand]) || representative.name,
+name: stripInventoryStatus(representative.name),
+shortName: shortenProductName(representative.name, [brand]) || stripInventoryStatus(representative.name),
 maker: brand || guessMakerFromName(representative.name) || '不明',
 price,
 source,
@@ -905,7 +912,7 @@ export function parseGeminiJanResponse(json, jan) {
   const maker = isUnknownGeminiField(brand) ? '不明' : brand;
   return {
     jan,
-    name,
+    name: stripInventoryStatus(name),
     shortName: shortenProductName(name, [maker]),
     maker,
     price: null,
