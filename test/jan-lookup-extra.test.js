@@ -50,16 +50,16 @@ test('one single listing wins over lot listings for the retail price', () => {
   });
 });
 
-test('case-only results use the dominant lot size instead of mixing lots', () => {
+test('case-only results use the smallest lot size instead of mixing lots', () => {
   const summary = summarizePrices([
     { name: '冷凍パスタ 272g×14個', price: 4984 },
     { name: '冷凍パスタ 272g×14個', price: 5063 },
     { name: '冷凍パスタ 272g×14個', price: 6076 },
     { name: '冷凍パスタ 272g×7個', price: 3146 }
   ]);
-  assert.equal(summary.median, 5063);
-  assert.equal(summary.count, 3);
-  assert.equal(summary.packCount, 14);
+  assert.equal(summary.median, 3146);
+  assert.equal(summary.count, 1);
+  assert.equal(summary.packCount, 7);
   assert.equal(summary.packUnit, '個');
 });
 
@@ -74,6 +74,13 @@ test('a 6-can pack JAN keeps the 6-can price instead of the 24-can case price', 
   assert.equal(summary.packCount, 6);
   assert.equal(summary.median, 1091);
   assert.equal(summary.count, 1);
+  const sixBottles = summarizePrices([
+    { name: '檸檬堂 350ml 缶 6本', price: 958 },
+    { name: '檸檬堂 350ml 缶 1ケース(24本)', price: 3780 },
+    { name: '檸檬堂 350ml×24本 1ケース', price: 3998 }
+  ]);
+  assert.equal(sixBottles.packCount, 6);
+  assert.equal(sixBottles.median, 958);
 });
 
 test('maker comes from parentBrands, product brand is kept separate', () => {

@@ -409,12 +409,7 @@ const group = groups.get(packInfo.count) || { packInfo, hits: [] };
 group.hits.push(hit);
 groups.set(packInfo.count, group);
 }
-const bySize = [...groups.values()].sort((a, b) => a.packInfo.count - b.packInfo.count);
-const smallest = bySize[0];
-const dominant = (smallest.hits.length >= 2 || smallest.hits.some((hit) => /パック/.test(hit.name)))
-? smallest
-: [...groups.values()].sort((a, b) =>
-b.hits.length - a.hits.length || b.packInfo.count - a.packInfo.count)[0];
+const dominant = [...groups.values()].sort((a, b) => a.packInfo.count - b.packInfo.count)[0];
 const prices = dominant.hits.map((hit) => hit.price);
 const packCount = dominant.packInfo.count;
 const packUnit = dominant.packInfo.unit || '本';
