@@ -21,7 +21,7 @@ const digits = String(text?? '')
 .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
 .replace(/[\s\-‐ー]/g, '');
 if (!/^\d+$/.test(digits)) return null;
-if (digits.length!== 8 && digits.length!== 12 && digits.length!== 13 && digits.length!== 18 && digits.length!== 20) return null;
+if (digits.length!== 8 && digits.length!== 12 && digits.length!== 13 && digits.length!== 18 && digits.length!== 20 && digits.length!== 24) return null;
 return digits;
 }
 
@@ -175,6 +175,12 @@ const head = code.slice(0, 13);
 if (head.startsWith('491') && code[13] === '0') return { kind: '雑誌コード（価格アドオン付き）', detail: '定期刊行物（雑誌）のコードに、本体価格のアドオンコードが続いた形式です。' };
 return { kind: '18桁コード', detail: '' };
 }
+if (code.length === 24) {
+const tail = classifyJanCode(code.slice(11));
+const rate = Number(code.slice(1, 3));
+if (tail.kind.includes('インストア') && rate >= 1 && rate < 100) return { kind: '値引きコード（24桁・推定形式）', detail: '多分、割引率と元のインストアコードを組み合わせた値引きラベルのコードです。埋め込み価格と割引率を読み解きます。' };
+return { kind: '24桁コード', detail: '' };
+}
 if (code.length === 20) {
 const head = classifyJanCode(code.slice(0, 13));
 if (head.kind.includes('インストア')) return { kind: '値引きコード（上貼りシール）', detail: '多分、元のインストアコードに割引率を組み合わせた値引きラベルのコードです。埋め込み価格と割引率を読み解きます。' };
@@ -221,6 +227,7 @@ return { kind: '不明', detail: '' };
 export function parseJanCode(text) {
 const jan = normalizeJanInput(text);
 if (!jan) return null;
+if (jan.length === 24) return { jan, checkDigitOk: isValidJanCheckDigit(jan.slice(11)) };
 if (jan.length === 20 || jan.length === 18) return { jan, checkDigitOk: isValidJanCheckDigit(jan.slice(0, 13)) };
 return { jan, checkDigitOk: isValidJanCheckDigit(jan)};
 }
@@ -275,8 +282,19 @@ export function decodeInstoreCode(jan) {
 const code = String(jan ?? '');
 // A failed check digit means some digit is wrong, so any embedded
 // price read from the digits would be a guess presented as fact.
-const checkTarget = code.length === 20 ? code.slice(0, 13) : code;
-if ((code.length === 12 || code.length === 13 || code.length === 20) && !isValidJanCheckDigit(checkTarget)) return null;
+const checkTarget = code.length === 20 ? code.slice(0, 13) : code.length === 24 ? code.slice(11) : code;
+if ((code.length === 12 || code.length === 13 || code.length === 20 || code.length === 24) && !isValidJanCheckDigit(checkTarget)) return null;
+if (code.length === 24) {
+// Tentative layout from one sample (tax-included 213 yen bread, 20%
+// off): 1 + discount rate (2 digits) + 8 unknown digits + the original
+// 13-digit in-store code whose embedded price is 198 yen.
+const rate = Number(code.slice(1, 3));
+const baseJan = code.slice(11);
+if (!rate || rate >= 100 || !classifyJanCode(baseJan).kind.includes('インストア')) return null;
+const basePrice = Number(baseJan.slice(8, 12));
+if (!basePrice) return null;
+return { isDiscountLabel: true, baseJan, basePrice, discountRate: rate, finalPrice: Math.round(basePrice * (100 - rate) / 100) };
+}
 if (code.length === 20) {
 const head = code.slice(0, 13);
 const headKind = classifyJanCode(head).kind;
@@ -1060,7 +1078,7 @@ const isdnResult = buildResult(jan, hits, '同人誌DB（ISDN）');
 if (isdnResult && cache) cache[jan] = isdnResult;
 return isdnResult;
 }
-if (jan.length === 20 || (jan.length === 13 && jan.startsWith('192')) || classifyJanCode(jan).kind.includes('インストア')) return null;
+if (jan.length === 20 || jan.length === 24 || (jan.length === 13 && jan.startsWith('192')) || classifyJanCode(jan).kind.includes('インストア')) return null;
 if (jan.length === 13 && (jan.startsWith('978') || jan.startsWith('979'))) {
 const hits = await fetchOpenBdJan(jan, fetchJsonFn).catch(() => []);
 result = buildResult(jan, hits, 'openBD（書誌情報）');

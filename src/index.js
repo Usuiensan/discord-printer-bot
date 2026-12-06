@@ -1081,10 +1081,11 @@ async function registerCommands(readyClient) {
 
 function buildJanInfoFields(jan, makerInfo = null) {
   const cls = classifyJanCode(jan);
-  const ok = isValidJanCheckDigit(jan.length === 20 || jan.length === 18 ? jan.slice(0, 13) : jan);
+  const checkTarget = jan.length === 24 ? jan.slice(11) : jan.length === 20 || jan.length === 18 ? jan.slice(0, 13) : jan;
+  const ok = isValidJanCheckDigit(checkTarget);
   const fields = [
     { name: 'JAN', value: jan, inline: true },
-    { name: 'チェックデジット', value: ok ? '✓ 一致' : '✗ 不一致（' + (jan.length === 12 && /^(45|49)/.test(jan) ? '12桁として計算した場合は末尾は ' + expectedCheckDigit(jan) : '末尾は ' + expectedCheckDigit(jan.length === 20 || jan.length === 18 ? jan.slice(0, 13) : jan) + ' が正しい') + '）', inline: true },
+    { name: 'チェックデジット', value: ok ? '✓ 一致' : '✗ 不一致（' + (jan.length === 12 && /^(45|49)/.test(jan) ? '12桁として計算した場合は末尾は ' + expectedCheckDigit(jan) : '末尾は ' + expectedCheckDigit(checkTarget) + ' が正しい') + '）', inline: true },
     { name: 'コード種別', value: cls.kind, inline: true }
   ];
   const country = gs1Country(jan);
@@ -1124,7 +1125,7 @@ function gs1LinkButton(jan) {
 }
 
 async function resolveJanMakerInfo(jan, result, cache) {
-  if (jan.length === 20 || jan.length === 18 || jan.startsWith('192') || classifyJanCode(jan).kind.includes('インストア')) return null;
+  if (jan.length === 20 || jan.length === 24 || jan.length === 18 || jan.startsWith('192') || classifyJanCode(jan).kind.includes('インストア')) return null;
   const code = makerCodeOf(jan);
   if (!code) return null;
   if (result?.maker && result.maker !== '不明') return { code, owner: result.maker };

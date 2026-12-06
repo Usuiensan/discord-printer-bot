@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildResult, extractPackCount, formatJanReply, parseYahooHits, summarizePrices } from '../src/janLookup.js';
+import { buildResult, classifyJanCode, decodeInstoreCode, extractPackCount, formatJanReply, parseJanCode, parseYahooHits, summarizePrices } from '../src/janLookup.js';
 
 test('extracts pack counts from case-sale names', () => {
   assert.equal(extractPackCount('大塚製薬 ポカリスエット 300ml ペットボトル 24本 1ケース'), 24);
@@ -119,4 +119,17 @@ test('content quantities like tablets are not pack counts', () => {
   ]);
   assert.equal(summary.singleOnly, true);
   assert.equal(summary.median, 943);
+});
+
+test('24-digit discount code decodes rate and embedded in-store price', () => {
+  const code = '120638967152724628501982';
+  assert.deepEqual(parseJanCode(code), { jan: code, checkDigitOk: true });
+  assert.equal(classifyJanCode(code).kind, '値引きコード（24桁・推定形式）');
+  assert.deepEqual(decodeInstoreCode(code), {
+    isDiscountLabel: true,
+    baseJan: '2724628501982',
+    basePrice: 198,
+    discountRate: 20,
+    finalPrice: 158
+  });
 });
