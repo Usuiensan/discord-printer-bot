@@ -659,9 +659,192 @@ url: ''
 }];
 }
 
+// Gemini with Google Search grounding is the last resort, after every
+// product source above misses. Grounded results are shown with their
+// citations and search suggestions and are deliberately not written to
+// the JAN cache.
+const GEMINI_COOLDOWN_MS = 30 * 60 * 1000;
+let geminiCooldownUntil = 0;
+export function geminiCooldownRemainingMs(now = Date.now()) {
+  return Math.max(0, geminiCooldownUntil - now);
+}
+function noteGeminiError(error) {
+  if (/HTTP (401|403|404|429)/.test(String(error?.message ?? error))) {
+    geminiCooldownUntil = Date.now() + GEMINI_COOLDOWN_MS;
+  }
+}
+function codeVariants(jan) {
+  const variants = new Set([jan]);
+  if (jan.length === 13) variants.add('0' + jan);
+  if (jan.length === 12) {
+    variants.add('0' + jan);
+    variants.add('00' + jan);
+  }
+  if (jan.length === 8) {
+    variants.add('00000' + jan);
+    variants.add('000000' + jan);
+  }
+  return [...variants];
+}
+function cleanGeminiField(value) {
+  return String(value ?? '')
+    .replace(/^[\s\-*・]+/, '')
+    .replace(/^\*\*(.*)\*\*$/, '$1')
+    .trim();
+}
+function isUnknownGeminiField(value) {
+  return !value || /^(不明|unknown|not found|見つかりませんでした?|なし|n\/a)$/i.test(value);
+}
+function extractGeminiResponse(json) {
+  const textParts = [];
+  const annotations = [];
+  const citations = [];
+  const suggestions = [];
+  let offset = 0;
+  const addText = (text, blockAnnotations = []) => {
+    const value = String(text ?? '');
+    if (!value) return;
+    for (const annotation of blockAnnotations) {
+      if (annotation?.type !== 'url_citation' || !annotation.url) continue;
+      const citation = {
+        title: String(annotation.title ?? ''),
+        url: String(annotation.url)
+      };
+      citations.push(citation);
+      annotations.push({
+        ...citation,
+        startIndex: Number.isFinite(annotation.start_index) ? offset + annotation.start_index : null,
+        endIndex: Number.isFinite(annotation.end_index) ? offset + annotation.end_index : null
+      });
+    }
+    textParts.push(value);
+    offset += value.length + 1;
+  };
+  for (const step of Array.isArray(json?.steps) ? json.steps : []) {
+    if (step?.type === 'google_search_call') {
+      for (const query of step.arguments?.queries ?? []) suggestions.push(String(query));
+    }
+    if (step?.type === 'model_output') {
+      for (const block of step.content ?? []) {
+        if (block?.type === 'text') addText(block.text, block.annotations ?? []);
+      }
+    }
+  }
+  const candidate = json?.candidates?.[0];
+  if (candidate) {
+    const text = (candidate.content?.parts ?? []).map((part) => part.text ?? '').join('');
+    const metadata = candidate.groundingMetadata ?? {};
+    const chunks = metadata.groundingChunks ?? [];
+    for (const chunk of chunks) {
+      if (chunk?.web?.uri) citations.push({ title: String(chunk.web.title ?? ''), url: String(chunk.web.uri) });
+    }
+    for (const support of metadata.groundingSupports ?? []) {
+      const segment = support.segment ?? {};
+      for (const index of support.groundingChunkIndices ?? []) {
+        const chunk = chunks[index]?.web;
+        if (!chunk?.uri) continue;
+        annotations.push({
+          title: String(chunk.title ?? ''),
+          url: String(chunk.uri),
+          startIndex: Number.isFinite(segment.startIndex) ? segment.startIndex : null,
+          endIndex: Number.isFinite(segment.endIndex) ? segment.endIndex : null
+        });
+      }
+    }
+    for (const query of metadata.webSearchQueries ?? []) suggestions.push(String(query));
+    addText(text);
+  }
+  const uniqueCitations = [...new Map(citations.filter((entry) => entry.url).map((entry) => [entry.url, entry])).values()];
+  const uniqueSuggestions = [...new Set(suggestions.map((query) => query.trim()).filter(Boolean))].slice(0, 5);
+  return {
+    text: textParts.join('\n').trim(),
+    annotations,
+    citations: uniqueCitations,
+    suggestions: uniqueSuggestions
+  };
+}
+export function parseGeminiJanResponse(json, jan) {
+  const { text, annotations, citations, suggestions } = extractGeminiResponse(json);
+  if (!text || citations.length === 0) return null;
+  const nameMatch = text.match(/(?:^|\n)\s*(?:[-*・]\s*)?商品名\s*[:：]\s*(.+)/);
+  const name = cleanGeminiField(nameMatch?.[1]);
+  if (!nameMatch || isUnknownGeminiField(name) || name.length > 200 || name === jan) return null;
+  const compactText = text.replace(/[\s\-‐ー]/g, '');
+  if (!codeVariants(jan).some((variant) => compactText.includes(variant))) return null;
+  const nameIndex = nameMatch.index + nameMatch[0].indexOf(name);
+  const productCited = annotations.length === 0 || annotations.some((annotation) =>
+    !Number.isFinite(annotation.startIndex) || !Number.isFinite(annotation.endIndex) ||
+    (annotation.startIndex < nameIndex + name.length && annotation.endIndex > nameIndex));
+  if (!productCited) return null;
+  const brand = cleanGeminiField(text.match(/(?:^|\n)\s*(?:[-*・]\s*)?ブランド\s*[:：]\s*(.+)/)?.[1]);
+  const maker = isUnknownGeminiField(brand) ? '不明' : brand;
+  return {
+    jan,
+    name,
+    shortName: shortenProductName(name, [maker]),
+    maker,
+    price: null,
+    source: 'Gemini（Google検索・推定）',
+    imageUrl: '',
+    url: citations[0].url,
+    foundAt: new Date().toISOString(),
+    groundedText: text.slice(0, 1500),
+    citations: citations.slice(0, 3),
+    searchSuggestions: suggestions,
+    doNotCache: true
+  };
+}
+export async function fetchGeminiJan(jan, apiKey, options = {}) {
+  if (!apiKey || geminiCooldownRemainingMs() > 0) return null;
+  const fetchFn = options.fetchFn ?? fetch;
+  const model = options.model || 'gemini-3.5-flash-lite';
+  const variants = codeVariants(jan);
+  const grouped = jan.length === 13 ? jan[0] + ' ' + jan.slice(1, 7) + ' ' + jan.slice(7) : '';
+  const country = gs1Country(jan);
+  const prompt = [
+    'Identify the retail product for this barcode using Google Search.',
+    'Barcode: ' + jan,
+    'Search the exact code and these equivalent forms: ' + [...variants, grouped].filter(Boolean).join(', '),
+    'Code type: ' + classifyJanCode(jan).kind + (country ? ' (GS1 issuing country/region: ' + country + ')' : ''),
+    'Search in the relevant languages. Only identify the product if a cited source explicitly associates the exact code or an equivalent form with that product. Do not infer from the GS1 prefix, manufacturer, a nearby code, or a similar product.',
+    'If the exact association is not certain, output exactly: 不明',
+    'If identified, output exactly these three lines in Japanese and cite the source for the product identification:',
+    '商品名: <product name>',
+    'ブランド: <brand or manufacturer, or 不明>',
+    '根拠: コード <exact matched code> がこの商品に対応する',
+    'Do not include a price or image.'
+  ].join('\n');
+  try {
+    const response = await fetchFn('https://generativelanguage.googleapis.com/v1beta/interactions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+        'Api-Revision': '2026-05-20'
+      },
+      body: JSON.stringify({
+        model,
+        input: prompt,
+        tools: [{ type: 'google_search' }],
+        store: false,
+        generation_config: { max_output_tokens: 2048 }
+      }),
+      signal: AbortSignal.timeout(30000)
+    });
+    if (!response.ok) throw new Error('HTTP ' + response.status + ' for generativelanguage.googleapis.com');
+    return parseGeminiJanResponse(await response.json(), jan);
+  } catch (error) {
+    noteGeminiError(error);
+    throw error;
+  }
+}
+
 export async function lookupJan(jan, options = {}) {
-const { yahooAppId = '', rakutenAppId = '', braveToken = '', cache = null, fetchJsonFn, fetchTextFn } = options;
-if (cache && cache[jan]) return {...cache[jan], fromCache: true};
+const { yahooAppId = '', rakutenAppId = '', braveToken = '', geminiApiKey = '', geminiModel = 'gemini-3.5-flash-lite', cache = null, fetchJsonFn, fetchTextFn, fetchGeminiFn } = options;
+if (cache && cache[jan]) {
+  if (String(cache[jan].source ?? '').startsWith('Gemini')) delete cache[jan];
+  else return {...cache[jan], fromCache: true};
+}
 if (jan.length === 18) return lookupJan(jan.slice(0, 13), options);
 if (jan.length === 20 && classifyJanCode(jan.slice(0, 13)).kind.startsWith('通常のJAN')) return lookupJan(jan.slice(0, 13), options);
 
@@ -699,7 +882,10 @@ const brand = offHits.find((hit) => hit.brand)?.brand ?? '';
 if (brand) result = { ...result, maker: brand };
 }
 }
-if (result && cache) cache[jan] = result;
+if (!result && geminiApiKey) {
+result = await fetchGeminiJan(jan, geminiApiKey, { model: geminiModel, fetchFn: fetchGeminiFn }).catch(() => null);
+}
+if (result && cache && !result.doNotCache) cache[jan] = result;
 return result;
 }
 
@@ -717,6 +903,11 @@ return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） 
 return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.count + '件の中央値（' + range + '）';
 }
 
+function markdownLink(label, url) {
+  const safeLabel = String(label ?? '').replace(/[\[\]]/g, '').trim().slice(0, 80) || url;
+  return '[' + safeLabel + '](' + url + ')';
+}
+
 export function buildEmbedFields(result, makerInfo = null) {
 const fields = [
 { name: 'JAN', value: result.jan, inline: true }
@@ -732,6 +923,20 @@ fields.push(
 if (makerInfo?.code) {
 fields.push({ name: 'メーカーコード', value: makerInfo.code + (makerInfo.owner ? '（持ち主：' + makerInfo.owner + '）' : ''), inline: false });
 }
+if (result.citations?.length) {
+fields.push({
+name: '出典',
+value: result.citations.slice(0, 3).map((citation) => markdownLink(citation.title || citation.url, citation.url)).join('\n').slice(0, 1024),
+inline: false
+});
+}
+if (result.searchSuggestions?.length) {
+fields.push({
+name: 'Google検索候補',
+value: result.searchSuggestions.slice(0, 5).map((query) => markdownLink(query, 'https://www.google.com/search?q=' + encodeURIComponent(query))).join('\n').slice(0, 1024),
+inline: false
+});
+}
 return fields;
 }
 
@@ -739,11 +944,11 @@ export function buildJanEmbedData(result, makerInfo = null) {
 if (!result) return null;
 return {
 title: result.shortName,
-description: result.name && result.name !== result.shortName ? result.name : null,
+description: result.groundedText || (result.name && result.name !== result.shortName ? result.name : null),
 fields: buildEmbedFields(result, makerInfo),
 imageUrl: result.imageUrl || '',
 url: result.url || '',
-footer: result.source + ' / ボタンで商品ラベル（情報＋写真＋バーコード）を印刷できます'
+footer: result.source + (result.doNotCache ? ' / 価格・画像は未確認' : ' / ボタンで商品ラベル（情報＋写真＋バーコード）を印刷できます')
 };
 }
 
@@ -797,6 +1002,12 @@ lines.push('小売価格：不明（価格情報なし）');
 }
 if (result.name && result.name!== result.shortName) {
 lines.push(`正式名称：${result.name}`);
+}
+if (result.citations?.length) {
+lines.push('出典：' + result.citations.slice(0, 3).map((citation) => citation.url).join(' '));
+}
+if (result.searchSuggestions?.length) {
+lines.push('Google検索候補：' + result.searchSuggestions.slice(0, 5).join(' / '));
 }
 return lines.join('\n');
 }

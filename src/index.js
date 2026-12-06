@@ -145,12 +145,14 @@ async function processJanLookup(message, parsed) {
     yahooAppId: config.yahooAppId,
     rakutenAppId: config.rakutenAppId,
     braveToken: config.braveSearchApiKey,
+    geminiApiKey: config.geminiApiKey,
+    geminiModel: config.geminiModel,
     cache
   }).catch((error) => {
     console.error(`JAN lookup failed for ${parsed.jan}:`, error);
     return null;
   });
-  if (result && !wasCached) {
+  if ((result && !wasCached && !result.doNotCache) || (wasCached && !cache[parsed.jan])) {
     await saveJanCacheQueued(cache);
   }
   const makerInfo = await resolveJanMakerInfo(parsed.jan, result, cache);
@@ -1144,14 +1146,20 @@ async function handleJanPrintButton(interaction) {
   try {
     const cache = await ensureJanCache();
     let result = cache[jan] ?? null;
+    if (result?.source?.startsWith('Gemini')) {
+      delete cache[jan];
+      result = null;
+    }
     if (!result) {
       result = await lookupJan(jan, {
         yahooAppId: config.yahooAppId,
         rakutenAppId: config.rakutenAppId,
         braveToken: config.braveSearchApiKey,
+        geminiApiKey: config.geminiApiKey,
+        geminiModel: config.geminiModel,
         cache
       });
-      if (result) await saveJanCache(config.janCachePath, cache).catch(() => {});
+      if (result && !result.doNotCache) await saveJanCache(config.janCachePath, cache).catch(() => {});
     }
     if (!result) {
       const cls = classifyJanCode(jan);
