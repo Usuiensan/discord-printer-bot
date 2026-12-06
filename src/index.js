@@ -34,7 +34,7 @@ import { createPrintBatcher } from './printBatcher.js';
 import { isOwnBotMessage } from './messageFilters.js';
 import { withErrorMention, withSilentFlags } from './discordMessageOptions.js';
 import { acknowledgeSlotInteraction, buildSlotMessage, drawSlot } from './slot.js';
-import { buildJanEmbedData, buildJanLabelBytes, classifyJanCode, decodeBookCode, decodeInstoreCode, decodeMagazineCode, expectedCheckDigit, gs1Country, fetchMakerOwner, formatJanReply, isValidJanCheckDigit, loadJanCache, lookupJan, makerCodeOf, parseJanCode, saveJanCache } from './janLookup.js';
+import { buildJanEmbedData, buildJanLabelBytes, classifyJanCode, decodeBookCode, decodeInstoreCode, decodeMagazineCode, expectedCheckDigit, gs1Country, fetchMakerOwner, formatJanReply, isValidJanCheckDigit, loadJanCache, lookupJan, makerCodeOf, parseJanCodes, saveJanCache } from './janLookup.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SEQUENCE_STATE_PATH = join(__dirname, '..', 'run', 'print-sequence.json');
@@ -114,8 +114,22 @@ async function pumpJanLookupQueue() {
 }
 
 async function handleJanLookupMessage(message) {
-  const parsed = parseJanCode(message.content ?? '');
-  if (!parsed) return;
+  const parsedList = parseJanCodes(message.content ?? '');
+  if (parsedList.length === 0) return;
+  if (!parsedList.some((parsed) => parsed.checkDigitOk)) {
+    for (const parsed of parsedList) await processJanLookup(message, parsed);
+    return;
+  }
+  await addReaction(message, '🔍');
+  enqueueJanLookup(async () => {
+    for (const parsed of parsedList) {
+      await processJanLookup(message, parsed);
+    }
+    await addReaction(message, '✅');
+  });
+}
+
+async function processJanLookup(message, parsed) {
   const replySilent = (content) =>
     message.reply(withSilentFlags({ content, allowedMentions: { parse: [] } })).catch(() => {});
   const janInfo = buildJanInfoFields(parsed.jan, { code: makerCodeOf(parsed.jan), owner: '' });
@@ -128,17 +142,6 @@ async function handleJanLookupMessage(message) {
     await message.reply(withSilentFlags({ embeds: [embed], allowedMentions: { parse: [] } })).catch(() => {});
     return;
   }
-  await addReaction(message, '🔍');
-  enqueueJanLookup(async () => {
-    await processJanLookup(message, parsed);
-    await addReaction(message, '✅');
-  });
-}
-
-async function processJanLookup(message, parsed) {
-  const replySilent = (content) =>
-    message.reply(withSilentFlags({ content, allowedMentions: { parse: [] } })).catch(() => {});
-  const janInfo = buildJanInfoFields(parsed.jan, { code: makerCodeOf(parsed.jan), owner: '' });
   const cache = await ensureJanCache();
   const wasCached = Boolean(cache[parsed.jan]);
   const result = await lookupJan(parsed.jan, {

@@ -225,6 +225,13 @@ if (jan.length === 20 || jan.length === 18) return { jan, checkDigitOk: isValidJ
 return { jan, checkDigitOk: isValidJanCheckDigit(jan)};
 }
 
+export function parseJanCodes(text) {
+const lines = String(text ?? '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+if (lines.length === 0) return [];
+const parsed = lines.map((line) => parseJanCode(line));
+return parsed.every(Boolean) ? parsed : [];
+}
+
 // In-store (NON-PLU) codes embed a price in digits 9-12. The 20-digit
 // discount-label form appends a separator digit, a 5-digit block whose
 // value is the discount rate (00040 = 40 percent off), and a final digit.
