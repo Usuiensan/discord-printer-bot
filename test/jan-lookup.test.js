@@ -30,19 +30,20 @@ test('validates EAN-8 check digits', () => {
 test('cleans product names without truncating them', () => {
   assert.equal(
     shortenProductName('大塚製薬 ポカリスエット 500ml ペットボトル', '大塚製薬'),
-    'ポカリスエット５００ｍｌペットボトル'
+    'ポカリスエット500mlペットボトル'
   );
   assert.equal(
     shortenProductName('サントリー天然水スパークリングレモン 500ml', 'サントリー'),
-    '天然水スパークリングレモン５００ｍｌ'
+    '天然水スパークリングレモン500ml'
   );
-  assert.equal(shortenProductName('ポカリスエット 300ml', '大塚製薬'), 'ポカリスエット３００ｍｌ');
+  assert.equal(shortenProductName('ポカリスエット 300ml', '大塚製薬'), 'ポカリスエット300ml');
+  assert.equal(shortenProductName('ポカリスエット ３００ｍｌ', '大塚製薬'), 'ポカリスエット３００ｍｌ');
 });
 
 test('shortening drops case-sale notation but keeps single capacity', () => {
   const short = shortenProductName('ポカリスエット 500ml×24本', '大塚製薬');
-  assert.ok(!short.includes('２４'));
-  assert.ok(short.includes('５００ｍｌ'));
+  assert.ok(!short.includes('24'));
+  assert.ok(short.includes('500ml'));
 });
 
 test('summarizes prices from single items only when available', () => {
@@ -85,7 +86,7 @@ test('builds and formats a reply within the spec', () => {
   assert.match(reply, /商品名：ポカリスエット/);
   assert.match(reply, /ブランド：大塚製薬/);
   assert.match(reply, /小売価格：約160円/);
-  assert.equal(result.shortName, 'ポカリスエット５００ｍｌ');
+  assert.equal(result.shortName, 'ポカリスエット500ml');
 });
 
 test('lookup uses Yahoo first and caches the result', async () => {
@@ -105,9 +106,21 @@ test('lookup returns null when no source is configured or nothing hits', async (
   assert.equal(await lookupJan('4987035348702', { yahooAppId: 'dummy', fetchJsonFn }), null);
 });
 
+test('inventory status is stripped and alphanumeric width is preserved', () => {
+  assert.equal(
+    shortenProductName('AMD RyzenThreadripper 9980X 目安在庫=△', 'AMD'),
+    'RyzenThreadripper9980X'
+  );
+  const result = buildResult('0730143317542', [
+    { name: 'AMD RyzenThreadripper 9980X 目安在庫=△', price: 1161528, brand: 'AMD' }
+  ], 'Yahoo!ショッピング');
+  assert.equal(result.name, 'AMD RyzenThreadripper 9980X');
+  assert.equal(result.shortName, 'RyzenThreadripper9980X');
+});
+
 test('bracketed condition tags are stripped from product names', () => {
   assert.equal(
     shortenProductName('【中古】 【美品】 ソニー α9 III ボディ [ILCE-9M3]', ''),
-    'ソニーα９ＩＩＩボディ'
+    'ソニーα9IIIボディ'
   );
 });
