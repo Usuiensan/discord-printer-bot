@@ -30,6 +30,39 @@ test('small pack products keep their pack price without unit conversion', () => 
   assert.equal(summary.unitPrice, null);
 });
 
+test('one single listing wins over lot listings for the retail price', () => {
+  assert.equal(extractPackCount('日清もちっと生パスタ 明太子クリーム 272g×14個'), 14);
+  assert.equal(extractPackCount('冷凍餃子 14個'), 1);
+  const summary = summarizePrices([
+    { name: '[冷凍] 日清もちっと生パスタ 明太子クリーム 272g×14個', price: 5063 },
+    { name: '[冷凍] 日清もちっと生パスタ 明太子クリーム 272g×7個', price: 3146 },
+    { name: '[冷凍] 日清もちっと生パスタ 明太子クリーム 272g', price: 371 }
+  ]);
+  assert.deepEqual(summary, {
+    median: 371,
+    min: 371,
+    max: 371,
+    count: 1,
+    singleOnly: true,
+    packCount: 1,
+    packUnit: '本',
+    unitPrice: null
+  });
+});
+
+test('case-only results use the dominant lot size instead of mixing lots', () => {
+  const summary = summarizePrices([
+    { name: '冷凍パスタ 272g×14個', price: 4984 },
+    { name: '冷凍パスタ 272g×14個', price: 5063 },
+    { name: '冷凍パスタ 272g×14個', price: 6076 },
+    { name: '冷凍パスタ 272g×7個', price: 3146 }
+  ]);
+  assert.equal(summary.median, 5063);
+  assert.equal(summary.count, 3);
+  assert.equal(summary.packCount, 14);
+  assert.equal(summary.packUnit, '個');
+});
+
 test('maker comes from parentBrands, product brand is kept separate', () => {
   const hits = parseYahooHits({
     hits: [{

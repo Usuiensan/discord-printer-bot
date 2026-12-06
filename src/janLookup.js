@@ -323,9 +323,17 @@ return toFullWidth(compact);
 export function extractPackInfo(name) {
 const normalized = String(name?? '').normalize('NFKC');
 let best = { count: 1, unit: '本' };
-for (const match of normalized.matchAll(/(\d+)\s*(本|缶|袋|箱|パック|食)/g)) {
+const patterns = [
+/[×xX]\s*(\d+)\s*(本|缶|袋|箱|パック|食|個)/g,
+/(\d+)\s*(本|缶|袋|箱|パック|食)/g,
+/(\d+)\s*個\s*(?:セット|入り?)/g
+];
+for (const pattern of patterns) {
+for (const match of normalized.matchAll(pattern)) {
 const count = Number(match[1]);
-if (Number.isFinite(count) && count > best.count) best = { count, unit: match[2] };
+const unit = match[2] || '個';
+if (Number.isFinite(count) && count > best.count) best = { count, unit };
+}
 }
 return best;
 }
@@ -348,7 +356,7 @@ export function summarizePrices(hits) {
 const all = hits.filter((hit) => Number.isFinite(hit.price) && hit.price > 0);
 if (all.length === 0) return null;
 const singles = all.filter((hit) =>!isCaseSaleName(hit.name));
-if (singles.length >= 2) {
+if (singles.length >= 1) {
 const prices = singles.map((hit) => hit.price);
 return {
 median: medianOf(prices),
@@ -361,17 +369,24 @@ packUnit: '本',
 unitPrice: null
 };
 }
-const prices = all.map((hit) => hit.price);
-const packInfos = all.map((hit) => extractPackInfo(hit.name));
-const packCounts = packInfos.map((info) => info.count).sort((a, b) => a - b);
-const packCount = packCounts[Math.floor(packCounts.length / 2)];
-const packUnit = packInfos.find((info) => info.count === packCount)?.unit || '本';
+const groups = new Map();
+for (const hit of all) {
+const packInfo = extractPackInfo(hit.name);
+const group = groups.get(packInfo.count) || { packInfo, hits: [] };
+group.hits.push(hit);
+groups.set(packInfo.count, group);
+}
+const dominant = [...groups.values()].sort((a, b) =>
+b.hits.length - a.hits.length || b.packInfo.count - a.packInfo.count)[0];
+const prices = dominant.hits.map((hit) => hit.price);
+const packCount = dominant.packInfo.count;
+const packUnit = dominant.packInfo.unit || '本';
 const median = medianOf(prices);
 return {
 median,
 min: Math.min(...prices),
 max: Math.max(...prices),
-count: all.length,
+count: dominant.hits.length,
 singleOnly: false,
 packCount,
 packUnit,
