@@ -1,42 +1,37 @@
 <!doctype html>
 <html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>伊豆旅行 立替登録</title>
+<title>伊豆旅行 画像読み取り</title>
 <style>
 body{font-family:system-ui,sans-serif;margin:0;padding:16px;background:#f6f6f4;color:#222}
 h1{font-size:20px} label{display:block;margin:14px 0 4px;font-weight:600}
-input,select,textarea,button{font-size:17px;padding:10px;width:100%;box-sizing:border-box;border:1px solid #bbb;border-radius:8px;background:#fff}
+input,textarea,button{font-size:17px;padding:10px;width:100%;box-sizing:border-box;border:1px solid #bbb;border-radius:8px;background:#fff}
 button{background:#1a6b4a;color:#fff;border:none;font-weight:700;margin-top:18px}
-button.sub{background:#555} .row{display:flex;gap:8px}.row>*{flex:1}
+button.sub{background:#555}
 video{width:100%;border-radius:8px;background:#000}
 .item{display:flex;gap:6px;align-items:center;margin:6px 0}.item input{padding:6px}
 .item .nm{flex:3}.item .qt{flex:1}.item .am{flex:2}.item button{width:auto;margin:0;padding:6px 10px;background:#a33}
 #msg{white-space:pre-wrap;margin-top:12px} .card{background:#fff;border-radius:10px;padding:12px;margin-top:16px}
-small{color:#666} table{width:100%;border-collapse:collapse;font-size:14px}td,th{padding:4px;border-bottom:1px solid #eee;text-align:right}td:first-child,th:first-child{text-align:left}
+small{color:#666}
 </style></head><body>
-<h1>伊豆旅行 立替・入金登録</h1>
+<h1>伊豆旅行 画像読み取り</h1>
 <div id="gate">
 <label>共有パスコード</label><input id="pass" type="password" autocomplete="current-password">
 <button id="enter">入る</button>
 </div>
 <div id="app" hidden>
-<label>名前</label><select id="name"></select>
-<div class="row"><div><label>種別</label><select id="type"></select></div>
-<div><label>プール</label><select id="pool"></select></div></div>
-<label>金額（円）</label><input id="amount" type="number" inputmode="numeric" min="1">
-<label>店名・どこで</label><input id="store" placeholder="例：マックスバリュ伊東店">
-<label>内容</label><input id="content" placeholder="例：BBQ食材、コンビニ氷">
-<label>備考</label><input id="note">
-
 <div class="card"><b>バーコード連続読み取り</b><br>
-<small>カメラでJANを次々読むと明細に積まれます。同じコードは数量が増えます。</small>
+<small>カメラでJANを次々読むと明細に積まれます。同じコードは数量が増えます。カメラが使えない場合はバーコード写真から読み取れます。</small>
 <video id="cam" playsinline muted hidden></video>
 <button class="sub" id="scanBtn">カメラ開始</button>
+<label>バーコード写真から読み取る</label>
+<input id="barcodePhoto" type="file" accept="image/*" capture="environment">
+<div id="scanMsg"></div>
 <div id="items"></div>
 <div id="itemsTotal"></div></div>
 
 <div class="card"><b>レシート写真・OCR</b><br>
-<small>写真から店名と合計を読み取って初期入力します。金額は必ず確認してください。</small>
+<small>写真から店名と合計を読み取ります。金額は必ず確認してください。</small>
 <input id="photo" type="file" accept="image/*" capture="environment">
 <div id="ocrMsg"></div></div>
 
@@ -44,38 +39,50 @@ small{color:#666} table{width:100%;border-collapse:collapse;font-size:14px}td,th
 <textarea id="receiptText" rows="12" readonly></textarea>
 <button class="sub" id="genText">テキスト生成</button>
 <button id="copyText">コピーする</button></div>
-<button id="submit">登録する（登録票を印刷）</button>
 <div id="msg"></div>
-<div class="card"><b>集計</b><div id="summary"></div>
-<button class="sub" id="reload">再読み込み</button>
-<button class="sub" id="csv">CSVダウンロード</button></div>
-<div class="card"><b>最近の登録</b><div id="entries"></div></div>
 </div>
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
-<script src="https://unpkg.com/@zxing/browser@0.1.5/umd/index.min.js"></script>
 <script>
 const $=id=>document.getElementById(id);
 let pass=localStorage.getItem('izuPass')||'';
-let items=[], photoData=null, idemKey=crypto.randomUUID();
+let items=[], ocrStore='', ocrTotal=null;
 const headers=()=>({'content-type':'application/json','x-passcode':pass});
 async function api(path,opt={}){const r=await fetch(path,{...opt,headers:{...headers(),...(opt.headers||{})}});
   if(r.status===401)throw new Error('パスコードが違います'); return r;}
 async function enter(){
   pass=$('pass').value||pass;
   const r=await api('/api/meta'); if(!r.ok)throw new Error('パスコードが違います');
-  const meta=await r.json(); localStorage.setItem('izuPass',pass);
-  for(const [id,list] of [['name',meta.names],['type',meta.types],['pool',meta.pools]]){
-    $(id).innerHTML=list.map(v=>`<option>${v}</option>`).join('');}
-  $('gate').hidden=true;$('app').hidden=false; refresh();
+  localStorage.setItem('izuPass',pass);
+  $('gate').hidden=true;$('app').hidden=false;
 }
 $('enter').onclick=()=>enter().catch(e=>alert(e.message));
 if(pass){$('pass').value=pass;enter().catch(()=>{});}
 
-// ---- barcode continuous scan ----
+// ---- ZXing loader with CDN fallback (iOS Chrome/WKWebView included) ----
+let zxingPromise=null;
+function loadScript(src){return new Promise((resolve,reject)=>{
+  const s=document.createElement('script');s.src=src;s.onload=resolve;s.onerror=reject;
+  document.head.appendChild(s);});}
+async function loadZXing(){
+  if(window.ZXingBrowser)return window.ZXingBrowser;
+  if(!zxingPromise)zxingPromise=(async()=>{
+    for(const src of [
+      'https://cdn.jsdelivr.net/npm/@zxing/browser@0.1.5/umd/index.min.js',
+      'https://unpkg.com/@zxing/browser@0.1.5/umd/index.min.js']){
+      try{await loadScript(src);if(window.ZXingBrowser)return window.ZXingBrowser;}catch{}
+    }
+    return null;
+  })();
+  return zxingPromise;
+}
+
+// ---- barcode scan ----
 let stream=null,scanning=false,lastCode='',lastAt=0;
 async function addCode(code){
+  code=String(code||'').replace(/\D/g,'');
+  if(!code)return;
   const now=Date.now();
-  if(code===lastCode&&now-lastAt<1500)return; // debounce same code
+  if(code===lastCode&&now-lastAt<1500)return;
   lastCode=code;lastAt=now;
   const found=items.find(i=>i.jan===code);
   if(found){found.qty++;renderItems();return;}
@@ -98,28 +105,72 @@ function renderItems(){
   document.querySelectorAll('#items [data-del]').forEach(el=>el.onclick=()=>{items.splice(Number(el.dataset.del),1);renderItems();});
   const total=items.reduce((s,i)=>s+i.qty*i.amount,0);
   $('itemsTotal').textContent=items.length?`明細合計 ${total.toLocaleString()}円`:'';
-  if(total>0)$('amount').value=total;
 }
 $('scanBtn').onclick=async()=>{
   if(scanning){stopScan();return;}
+  // iOS Chrome has no BarcodeDetector; ZXing is the normal path there.
+  // Never gate on BarcodeDetector presence alone.
+  if(!navigator.mediaDevices?.getUserMedia){
+    $('scanMsg').textContent='このブラウザではカメラ映像を使えません。下の「バーコード写真から読み取る」を使ってください。';
+    return;
+  }
   try{
     stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});
     const video=$('cam');video.srcObject=stream;video.hidden=false;await video.play();
-    scanning=true;$('scanBtn').textContent='カメラ停止';
+    scanning=true;$('scanBtn').textContent='カメラ停止';$('scanMsg').textContent='';
     if('BarcodeDetector' in window){
       const det=new BarcodeDetector({formats:['ean_13','ean_8','upc_a','upc_e']});
       (async()=>{while(scanning){try{const codes=await det.detect(video);
         for(const c of codes)await addCode(c.rawValue);}catch{}
         await new Promise(r=>setTimeout(r,250));}})();
-    }else if(window.ZXingBrowser){
-      const reader=new ZXingBrowser.BrowserMultiFormatReader();
-      reader.decodeFromVideoElement(video,(result)=>{if(result)addCode(result.getText());});
-      window._zxingReader=reader;
-    }else alert('このブラウザはバーコード読み取り未対応です');
-  }catch(e){alert('カメラを使えません: '+e.message);}
+    }else{
+      const ZXingBrowser=await loadZXing();
+      if(ZXingBrowser){
+        const reader=new ZXingBrowser.BrowserMultiFormatReader();
+        window._zxingReader=reader;
+        await reader.decodeFromVideoElement(video,(result)=>{if(result)addCode(result.getText());});
+      }else{
+        stopScan();
+        $('scanMsg').textContent='バーコード読み取りライブラリを読み込めませんでした。下の「バーコード写真から読み取る」を使ってください。';
+      }
+    }
+  }catch(e){
+    stopScan();
+    $('scanMsg').textContent='カメラを使えません（'+e.message+'）。下の「バーコード写真から読み取る」を使ってください。';
+  }
 };
-function stopScan(){scanning=false;stream?.getTracks().forEach(t=>t.stop());
-  window._zxingReader?.reset?.();$('cam').hidden=true;$('scanBtn').textContent='カメラ開始';}
+function stopScan(){scanning=false;stream?.getTracks().forEach(t=>t.stop());stream=null;
+  try{window._zxingReader?.reset?.();}catch{}
+  $('cam').hidden=true;$('scanBtn').textContent='カメラ開始';}
+
+// ---- barcode decode from a still photo (fallback for any browser) ----
+$('barcodePhoto').onchange=async()=>{
+  const file=$('barcodePhoto').files[0];if(!file)return;
+  $('scanMsg').textContent='バーコード写真を解析中…';
+  try{
+    let code=null;
+    if('BarcodeDetector' in window){
+      const det=new BarcodeDetector({formats:['ean_13','ean_8','upc_a','upc_e']});
+      const bmp=await createImageBitmap(file);
+      const codes=await det.detect(bmp);
+      if(codes.length)code=codes[0].rawValue;
+    }
+    if(!code){
+      const ZXingBrowser=await loadZXing();
+      if(!ZXingBrowser)throw new Error('読み取りライブラリを読み込めませんでした');
+      const url=URL.createObjectURL(file);
+      try{
+        const reader=new ZXingBrowser.BrowserMultiFormatReader();
+        const result=await reader.decodeFromImageUrl(url);
+        code=result.getText();
+      }finally{URL.revokeObjectURL(url);}
+    }
+    if(!code)throw new Error('バーコードが見つかりませんでした');
+    await addCode(code);
+    $('scanMsg').textContent='読み取りました: '+code;
+  }catch(e){$('scanMsg').textContent='読み取れませんでした: '+e.message;}
+  $('barcodePhoto').value='';
+};
 
 // ---- receipt OCR (browser-side Tesseract) ----
 $('photo').onchange=async()=>{
@@ -129,7 +180,6 @@ $('photo').onchange=async()=>{
   const canvas=document.createElement('canvas');
   canvas.width=img.width*scale;canvas.height=img.height*scale;
   canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height);
-  photoData=canvas.toDataURL('image/jpeg',0.85);
   $('ocrMsg').textContent='OCR中…';
   try{
     const {data}=await Tesseract.recognize(canvas,'jpn+eng');
@@ -145,52 +195,25 @@ $('photo').onchange=async()=>{
     }
     if(!total){const nums=[...text.replaceAll(',','').matchAll(/[¥￥](\d{2,7})/g)].map(m=>Number(m[1]));
       if(nums.length)total=Math.max(...nums);}
-    if(store&&!$('store').value)$('store').value=store.slice(0,40); window._ocrLines=lines;
-    if(total)$('amount').value=total;
-    $('ocrMsg').textContent=`OCR結果: 店名=${store||'不明'} 合計=${total?total.toLocaleString()+'円':'不明'}（要確認）`;
-  }catch(e){$('ocrMsg').textContent='OCR失敗（写真は添付されます）: '+e.message;}
+    if(store)ocrStore=store.slice(0,40);
+    if(total)ocrTotal=total;
+    $('ocrMsg').textContent=`OCR結果: 店名=${ocrStore||'不明'} 合計=${ocrTotal?ocrTotal.toLocaleString()+'円':'不明'}（要確認）`;
+  }catch(e){$('ocrMsg').textContent='OCR失敗: '+e.message;}
 };
 
-$('submit').onclick=async()=>{
-  $('submit').disabled=true;
-  try{
-    const body={name:$('name').value,type:$('type').value,pool:$('pool').value,
-      amount:Number($('amount').value),content:$('content').value,note:$('note').value,
-      items:items.map(i=>({...i,amount:i.qty*i.amount})),photo:photoData,idempotencyKey:idemKey};
-    const r=await api('/api/entries',{method:'POST',body:JSON.stringify(body)});
-    const d=await r.json(); if(!r.ok)throw new Error(d.error||'登録失敗');
-    $('msg').textContent=`登録済み No.${d.entry.id} ${d.entry.name} ${d.entry.amount.toLocaleString()}円（登録票を印刷キューへ）`;
-    items=[];photoData=null;$('photo').value='';$('amount').value='';$('content').value='';$('note').value='';
-    idemKey=crypto.randomUUID();renderItems();refresh();
-  }catch(e){$('msg').textContent='エラー: '+e.message;}
-  $('submit').disabled=false;
-};
-async function refresh(){
-  const r=await api('/api/entries');const d=await r.json();
-  const people=Object.entries(d.summary.people);
-  $('summary').innerHTML='<table><tr><th>名前</th><th>立替</th><th>入金</th><th>返金</th><th>未精算</th></tr>'+
-    people.map(([n,p])=>`<tr><td>${n}</td><td>${p.立替.toLocaleString()}</td><td>${p.入金.toLocaleString()}</td><td>${p.返金.toLocaleString()}</td><td>${p.未精算.toLocaleString()}</td></tr>`).join('')+'</table>'+
-    Object.entries(d.summary.pools).map(([n,p])=>`<div>${n}プール残高 ${p.残高.toLocaleString()}円</div>`).join('');
-  $('entries').innerHTML=d.entries.slice(0,20).map(e=>
-    `<div>No.${e.id} ${e.name} ${e.type} ${e.amount.toLocaleString()}円（${e.pool}）${e.content||''}
-     <button class="sub" style="width:auto;padding:2px 8px;margin:0" onclick="reprint(${e.id})">再印刷</button></div>`).join('');
-}
-window.reprint=async(id)=>{await api('/api/reprint',{method:'POST',body:JSON.stringify({entryId:id})});alert('再印刷をキューへ入れました');};
 function buildReceiptText(){
-  const now=new Date().toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'});
-  const lines=['```','立替登録',`立替者：${$('name').value}`,`プール：${$('pool').value}`,
-    $('store').value?`店名：${$('store').value}`:null,`日時：${now}`,'----------------'].filter(Boolean);
+  const lines=['```'];
+  if(ocrStore)lines.push(ocrStore);
+  if(ocrStore&&items.length)lines.push('----------------');
   for(const i of items)lines.push(`${i.name} x${i.qty} ${(i.qty*i.amount).toLocaleString()}円`);
-  if(!items.length&&$('content').value)lines.push($('content').value);
-  lines.push('----------------',`合計：${Number($('amount').value||0).toLocaleString()}円`);
-  if($('note').value)lines.push(`備考：${$('note').value}`);
-  lines.push('```');return lines.join('\n');
+  const itemsTotal=items.reduce((s,i)=>s+i.qty*i.amount,0);
+  const total=items.length?itemsTotal:(ocrTotal||0);
+  if(items.length)lines.push('----------------');
+  lines.push(`合計：${total.toLocaleString()}円`,'```');
+  return lines.join('\n');
 }
 $('genText').onclick=()=>{$('receiptText').value=buildReceiptText();};
 $('copyText').onclick=async()=>{if(!$('receiptText').value)$('receiptText').value=buildReceiptText();
   try{await navigator.clipboard.writeText($('receiptText').value);$('msg').textContent='コピーしました。Discordに貼ってください。';}
   catch{$('receiptText').select();document.execCommand('copy');$('msg').textContent='コピーしました。';}};
-$('reload').onclick=refresh;
-$('csv').onclick=async()=>{const r=await api('/api/export.csv');const blob=await r.blob();
-  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='izu-ledger.csv';a.click();};
 </script></body></html>

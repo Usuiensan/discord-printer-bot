@@ -1,6 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { summarize, buildSlipBytes } from '../tools/izu-ledger/server.mjs';
+
+test('form is image-reading only, with photo decode fallback for iOS Chrome', () => {
+  const html = readFileSync(new URL('../tools/izu-ledger/form.html', import.meta.url), 'utf8');
+  for (const id of ['name', 'type', 'pool', 'amount', 'store', 'content', 'note']) {
+    assert.ok(!html.includes(`id="${id}"`), `input #${id} must be removed`);
+  }
+  // No dead-end "unsupported browser" gate: ZXing loads with CDN fallback,
+  // and a still-photo decode path exists when camera video is unavailable.
+  assert.ok(!html.includes('このブラウザはバーコード読み取り未対応です'));
+  assert.ok(html.includes('decodeFromImageUrl'));
+  assert.ok(html.includes('cdn.jsdelivr.net/npm/@zxing/browser'));
+  assert.ok(html.includes('バーコード写真から読み取る'));
+});
 
 test('summarize computes unsettled advances and pool balance', () => {
   const s = summarize([
