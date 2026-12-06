@@ -1106,7 +1106,7 @@ export async function fetchGeminiJan(jan, apiKey, options = {}) {
 export async function lookupJan(jan, options = {}) {
 const { yahooAppId = '', rakutenAppId = '', braveToken = '', geminiApiKey = '', geminiModel = 'gemini-3.5-flash-lite', upcItemDbEnabled = true, upcItemDbMinIntervalMs = 10000, cache = null, fetchJsonFn, fetchTextFn, fetchGeminiFn } = options;
 const aeonEnabled = options.aeonEnabled ?? Boolean(fetchTextFn);
-const pmdaEnabled = options.pmdaEnabled ?? !fetchTextFn;
+const pmdaEnabled = options.pmdaEnabled ?? false;
 if (cache && cache[jan]) {
   if (String(cache[jan].source ?? '').startsWith('Gemini')) delete cache[jan];
   else return {...cache[jan], fromCache: true};
