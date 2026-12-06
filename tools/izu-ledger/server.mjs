@@ -14,7 +14,8 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = process.env.IZU_LEDGER_DATA_DIR || '/opt/izu-ledger-data';
 const PORT = Number(process.env.IZU_LEDGER_PORT || 8790);
 const HOST = process.env.IZU_LEDGER_HOST || '0.0.0.0';
-const PASSCODE = process.env.IZU_LEDGER_PASSCODE || '';
+const PATH_SECRET = process.env.IZU_LEDGER_PATH_SECRET || '';
+const SHEET_TOKEN = process.env.IZU_LEDGER_SHEET_TOKEN || '';
 const POLLER_TOKEN = process.env.IZU_LEDGER_POLLER_TOKEN || '';
 const BOT_ENV_PATH = process.env.IZU_LEDGER_BOT_ENV || '/opt/discord-printer-bot/.env';
 export const DEFAULT_NAMES = ['よるみゃ','エフギア','てぬて','せい','うすいえんさん','subarunyan','紫曽','りーふ','つみき','ひなた','椅子','nodacchi','IYA','ぴまん！','ふぁぼにゃん'];
@@ -79,7 +80,7 @@ export function buildSlipBytes(entry) {
   b.line(`プール：${entry.pool}`);
   if (entry.content) b.line(`内容：${entry.content}`);
   for (const item of entry.items || []) {
-    b.line(`・${item.name || item.jan} x${item.qty} ${Number(item.amount).toLocaleString('ja-JP')}円`);
+    b.line(`・${item.name || item.jan} ${Number(item.unitPrice ?? item.amount ?? 0).toLocaleString('ja-JP')}円x${item.qty}=${(Number(item.unitPrice ?? item.amount ?? 0) * item.qty).toLocaleString('ja-JP')}円`);
   }
   if (entry.note) b.line(`備考：${entry.note}`);
   b.align('center');
@@ -89,30 +90,44 @@ export function buildSlipBytes(entry) {
   return b.build();
 }
 
-// ---- auth ----
-const attempts = new Map();
-function passcodeOk(req) {
-  if (!PASSCODE) return false;
-  const ip = req.socket.remoteAddress || '?';
-  const now = Date.now();
-  const rec = attempts.get(ip) || { count: 0, until: 0 };
-  if (rec.until > now) return false;
-  const given = req.headers['x-passcode'] || '';
-  const ok = given.length === PASSCODE.length &&
-    crypto.timingSafeEqual(Buffer.from(given), Buffer.from(PASSCODE));
-  if (!ok) {
-    rec.count += 1;
-    if (rec.count >= 10) { rec.until = now + 5 * 60_000; rec.count = 0; }
-    attempts.set(ip, rec);
-  } else attempts.delete(ip);
-  return ok;
+// ---- auth: long secret in URL path (no passcode screen) ----
+// The form and its API live under /<PATH_SECRET>/...; everything else 404s.
+// The spreadsheet endpoint uses a separate token so sharing the sheet does
+// not expose the app URL. Secrets live only in the CT100 env file.
+function secretEquals(given, expected) {
+  if (!expected || !given || given.length !== expected.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(given), Buffer.from(expected));
+}
+export function matchSecretPath(pathname, secret) {
+  const m = pathname.match(/^\/([^/]+)(\/.*)?$/);
+  if (!m) return null;
+  let given;
+  try { given = decodeURIComponent(m[1]); } catch { return null; }
+  if (!secretEquals(given, secret)) return null;
+  return m[2] || '/';
+}
+export function sheetCsvRow(name, price) {
+  // One CSV row for Sheets IMPORTDATA; guard against formula injection.
+  let n = String(name ?? '');
+  if (/^[=+\-@\t\r]/.test(n)) n = "'" + n;
+  const cell = `"${n.replaceAll('"', '""')}"`;
+  const p = price != null && Number.isFinite(price) ? String(Math.round(price)) : '';
+  return `${cell},${p}\n`;
+}
+// Burst-tolerant global rate limit for the sheet endpoint (upstream APIs).
+const sheetHits = [];
+function sheetRateOk(now = Date.now()) {
+  while (sheetHits.length && sheetHits[0] < now - 60_000) sheetHits.shift();
+  if (sheetHits.length >= 120) return false;
+  sheetHits.push(now);
+  return true;
 }
 function pollerOk(req) {
   return POLLER_TOKEN && req.headers.authorization === `Bearer ${POLLER_TOKEN}`;
 }
 
 function sendJson(res, status, value) {
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
   res.end(JSON.stringify(value));
 }
 function readBody(req, limit = 8 * 1024 * 1024) {
@@ -152,13 +167,29 @@ async function janLookupResponse(code) {
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-    const p = url.pathname;
-    if (req.method === 'GET' && p === '/') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-      res.end(FORM_HTML);
+    let p = url.pathname;
+    if (req.method === 'GET' && p === '/health') return sendJson(res, 200, { ok: true });
+
+    // Spreadsheet JAN lookup: /sheet/<SHEET_TOKEN>/jan.csv?code=...
+    const sheetMatch = p.match(/^\/sheet\/([^/]+)\/jan\.csv$/);
+    if (sheetMatch) {
+      let given = '';
+      try { given = decodeURIComponent(sheetMatch[1]); } catch { /* 404 below */ }
+      if (req.method !== 'GET' || !secretEquals(given, SHEET_TOKEN)) {
+        return sendJson(res, 404, { error: 'not found' });
+      }
+      if (!sheetRateOk()) return sendJson(res, 429, { error: 'too many requests' });
+      const code = (url.searchParams.get('code') || '').replace(/\D/g, '');
+      let row = sheetCsvRow('', null);
+      if (code) {
+        const d = await janLookupResponse(code);
+        row = sheetCsvRow(d.name || '', d.amount ?? null);
+      }
+      res.writeHead(200, { 'content-type': 'text/csv; charset=utf-8',
+        'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+      res.end(row);
       return;
     }
-    if (req.method === 'GET' && p === '/health') return sendJson(res, 200, { ok: true });
 
     // print queue (poller token)
     if (p.startsWith('/api/print/')) {
@@ -189,7 +220,15 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 404, { error: 'not found' });
     }
 
-    if (!passcodeOk(req)) return sendJson(res, 401, { error: 'パスコードが違います' });
+    const rest = matchSecretPath(p, PATH_SECRET);
+    if (rest === null) return sendJson(res, 404, { error: 'not found' });
+    p = rest;
+    if (req.method === 'GET' && p === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+      res.end(FORM_HTML);
+      return;
+    }
 
     if (req.method === 'GET' && p === '/api/meta') {
       return sendJson(res, 200, { names: NAMES.length ? NAMES : DEFAULT_NAMES, types: TYPES, pools: POOLS });
@@ -212,7 +251,8 @@ const server = http.createServer(async (req, res) => {
         note: String(body.note || '').slice(0, 200),
         items: Array.isArray(body.items) ? body.items.slice(0, 50).map(i => ({
           jan: String(i.jan || '').slice(0, 20), name: String(i.name || '').slice(0, 100),
-          qty: Math.max(1, Math.min(99, Number(i.qty) || 1)), amount: Math.round(Number(i.amount) || 0),
+          qty: Math.max(1, Math.min(999, Math.round(Number(i.qty) || 1))),
+          unitPrice: Math.round(Number(i.unitPrice ?? i.amount) || 0),
         })) : [],
         idempotencyKey: String(body.idempotencyKey || '').slice(0, 64),
         photo: null,
@@ -251,7 +291,8 @@ const server = http.createServer(async (req, res) => {
       for (const e of ledger.entries) rows.push([e.id, e.createdAt, e.name, e.type, e.pool, e.amount, e.content, e.note]);
       const csv = rows.map(r => r.map(v => `"${String(v ?? '').replaceAll('"', '""')}"`).join(',')).join('\n');
       res.writeHead(200, { 'content-type': 'text/csv; charset=utf-8',
-        'content-disposition': 'attachment; filename="izu-ledger.csv"' });
+        'content-disposition': 'attachment; filename="izu-ledger.csv"',
+        'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
       res.end('\ufeff' + csv);
       return;
     }
@@ -259,7 +300,7 @@ const server = http.createServer(async (req, res) => {
       const file = path.basename(p);
       const full = path.join(DATA_DIR, 'photos', file);
       if (!fs.existsSync(full)) return sendJson(res, 404, { error: 'not found' });
-      res.writeHead(200, { 'content-type': file.endsWith('.png') ? 'image/png' : 'image/jpeg', 'cache-control': 'no-store' });
+      res.writeHead(200, { 'content-type': file.endsWith('.png') ? 'image/png' : 'image/jpeg', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
       fs.createReadStream(full).pipe(res);
       return;
     }
@@ -273,8 +314,8 @@ const server = http.createServer(async (req, res) => {
 const FORM_HTML = fs.readFileSync(path.join(HERE, 'form.html'), 'utf8');
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  if (!PASSCODE || !POLLER_TOKEN) {
-    console.error('IZU_LEDGER_PASSCODE and IZU_LEDGER_POLLER_TOKEN are required');
+  if (!PATH_SECRET || !SHEET_TOKEN || !POLLER_TOKEN) {
+    console.error('IZU_LEDGER_PATH_SECRET, IZU_LEDGER_SHEET_TOKEN and IZU_LEDGER_POLLER_TOKEN are required');
     process.exit(1);
   }
   loadLedger();

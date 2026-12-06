@@ -9,17 +9,15 @@ input,textarea,button{font-size:17px;padding:10px;width:100%;box-sizing:border-b
 button{background:#1a6b4a;color:#fff;border:none;font-weight:700;margin-top:18px}
 button.sub{background:#555}
 video{width:100%;border-radius:8px;background:#000}
-.item{display:flex;gap:6px;align-items:center;margin:6px 0}.item input{padding:6px}
-.item .nm{flex:3}.item .qt{flex:1}.item .am{flex:2}.item button{width:auto;margin:0;padding:6px 10px;background:#a33}
+.item{border-top:1px solid #ddd;padding:8px 0}.item .row{display:flex;gap:6px;align-items:center;margin:4px 0}
+.item input{padding:8px}.item .nm{flex:1}.item .up{width:96px}.item .qt{width:64px;text-align:center}
+.item button{width:auto;margin:0;padding:8px 14px}.item .step{background:#1a6b4a;font-size:20px;line-height:1}
+.item .del{background:#a33}.item .sub{font-weight:700;margin-left:auto}
 #msg{white-space:pre-wrap;margin-top:12px} .card{background:#fff;border-radius:10px;padding:12px;margin-top:16px}
 small{color:#666}
 </style></head><body>
 <h1>伊豆旅行 画像読み取り</h1>
-<div id="gate">
-<label>共有パスコード</label><input id="pass" type="password" autocomplete="current-password">
-<button id="enter">入る</button>
-</div>
-<div id="app" hidden>
+<div id="app">
 <div class="card"><b>バーコード連続読み取り</b><br>
 <small>カメラでJANを次々読むと明細に積まれます。同じコードは数量が増えます。カメラが使えない場合はバーコード写真から読み取れます。</small>
 <video id="cam" playsinline muted hidden></video>
@@ -44,19 +42,10 @@ small{color:#666}
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
 <script>
 const $=id=>document.getElementById(id);
-let pass=localStorage.getItem('izuPass')||'';
+// The long secret is in this page's URL path; API calls stay under it.
+const BASE=location.pathname.replace(/\/?$/,'/');
 let items=[], ocrStore='', ocrTotal=null;
-const headers=()=>({'content-type':'application/json','x-passcode':pass});
-async function api(path,opt={}){const r=await fetch(path,{...opt,headers:{...headers(),...(opt.headers||{})}});
-  if(r.status===401)throw new Error('パスコードが違います'); return r;}
-async function enter(){
-  pass=$('pass').value||pass;
-  const r=await api('/api/meta'); if(!r.ok)throw new Error('パスコードが違います');
-  localStorage.setItem('izuPass',pass);
-  $('gate').hidden=true;$('app').hidden=false;
-}
-$('enter').onclick=()=>enter().catch(e=>alert(e.message));
-if(pass){$('pass').value=pass;enter().catch(()=>{});}
+async function api(path,opt={}){return fetch(BASE+path.replace(/^\//,''),opt);}
 
 // ---- ZXing loader with CDN fallback (iOS Chrome/WKWebView included) ----
 let zxingPromise=null;
@@ -86,24 +75,33 @@ async function addCode(code){
   lastCode=code;lastAt=now;
   const found=items.find(i=>i.jan===code);
   if(found){found.qty++;renderItems();return;}
-  const item={jan:code,name:'照会中…',qty:1,amount:0};items.push(item);renderItems();
+  const item={jan:code,name:'照会中…',qty:1,unitPrice:0};items.push(item);renderItems();
   try{const r=await api('/api/jan?code='+encodeURIComponent(code));const d=await r.json();
-    item.name=d.name||code; if(d.amount)item.amount=d.amount;
+    item.name=d.name||code; if(d.amount)item.unitPrice=d.amount;
     if(d.priceNote)item.note=d.priceNote;
   }catch{item.name=code;}
   renderItems();
 }
 function renderItems(){
   $('items').innerHTML=items.map((i,idx)=>`<div class="item">
-    <input class="nm" value="${i.name.replaceAll('"','&quot;')}" data-i="${idx}" data-k="name">
-    <input class="qt" type="number" min="1" value="${i.qty}" data-i="${idx}" data-k="qty">
-    <input class="am" type="number" value="${i.amount}" data-i="${idx}" data-k="amount">
-    <button data-del="${idx}">×</button></div>
-    ${i.note?`<small>${i.jan} ${i.note}</small>`:''}`).join('');
+    <div class="row"><input class="nm" value="${i.name.replaceAll('"','&quot;')}" data-i="${idx}" data-k="name" aria-label="商品名">
+    <button class="del" data-del="${idx}" aria-label="削除">×</button></div>
+    <div class="row"><label>単価<input class="up" type="number" min="0" inputmode="numeric" value="${i.unitPrice}" data-i="${idx}" data-k="unitPrice"></label>
+    <button class="step" data-dec="${idx}" aria-label="個数を減らす">−</button>
+    <input class="qt" type="number" min="1" max="999" inputmode="numeric" value="${i.qty}" data-i="${idx}" data-k="qty" aria-label="個数">
+    <button class="step" data-inc="${idx}" aria-label="個数を増やす">＋</button>
+    <span class="sub">小計 ${(i.qty*i.unitPrice).toLocaleString()}円</span></div>
+    ${i.note?`<small>${i.jan} ${i.note}</small>`:''}</div>`).join('');
   document.querySelectorAll('#items input').forEach(el=>el.onchange=()=>{
-    const i=items[Number(el.dataset.i)];i[el.dataset.k]=el.dataset.k==='name'?el.value:Number(el.value);renderItems();});
+    const i=items[Number(el.dataset.i)];
+    if(el.dataset.k==='name')i.name=el.value;
+    else if(el.dataset.k==='qty')i.qty=Math.max(1,Math.min(999,Math.round(Number(el.value)||1)));
+    else i.unitPrice=Math.max(0,Math.round(Number(el.value)||0));
+    renderItems();});
   document.querySelectorAll('#items [data-del]').forEach(el=>el.onclick=()=>{items.splice(Number(el.dataset.del),1);renderItems();});
-  const total=items.reduce((s,i)=>s+i.qty*i.amount,0);
+  document.querySelectorAll('#items [data-inc]').forEach(el=>el.onclick=()=>{const i=items[Number(el.dataset.inc)];i.qty=Math.min(999,i.qty+1);renderItems();});
+  document.querySelectorAll('#items [data-dec]').forEach(el=>el.onclick=()=>{const i=items[Number(el.dataset.dec)];i.qty=Math.max(1,i.qty-1);renderItems();});
+  const total=items.reduce((sum,i)=>sum+i.qty*i.unitPrice,0);
   $('itemsTotal').textContent=items.length?`明細合計 ${total.toLocaleString()}円`:'';
 }
 $('scanBtn').onclick=async()=>{
@@ -205,8 +203,8 @@ function buildReceiptText(){
   const lines=['```'];
   if(ocrStore)lines.push(ocrStore);
   if(ocrStore&&items.length)lines.push('----------------');
-  for(const i of items)lines.push(`${i.name} x${i.qty} ${(i.qty*i.amount).toLocaleString()}円`);
-  const itemsTotal=items.reduce((s,i)=>s+i.qty*i.amount,0);
+  for(const i of items)lines.push(`${i.name} ${i.unitPrice.toLocaleString()}円×${i.qty}＝${(i.qty*i.unitPrice).toLocaleString()}円`);
+  const itemsTotal=items.reduce((sum,i)=>sum+i.qty*i.unitPrice,0);
   const total=items.length?itemsTotal:(ocrTotal||0);
   if(items.length)lines.push('----------------');
   lines.push(`合計：${total.toLocaleString()}円`,'```');
