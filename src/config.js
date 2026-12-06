@@ -193,5 +193,6 @@ export const config = {
   braveSearchApiKey: optionalEnv('BRAVE_SEARCH_API_KEY', ''),
   geminiApiKey: optionalEnv('GEMINI_API_KEY', ''),
   geminiModel: optionalEnv('GEMINI_MODEL', 'gemini-3.5-flash-lite'),
+  upcItemDbEnabled: boolEnv('UPCITEMDB_ENABLED', true),
   janCachePath: optionalEnv('JAN_CACHE_PATH', 'data/jan-cache.json')
 };

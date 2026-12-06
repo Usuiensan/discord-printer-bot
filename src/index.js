@@ -147,6 +147,7 @@ async function processJanLookup(message, parsed) {
     braveToken: config.braveSearchApiKey,
     geminiApiKey: config.geminiApiKey,
     geminiModel: config.geminiModel,
+    upcItemDbEnabled: config.upcItemDbEnabled,
     cache
   }).catch((error) => {
     console.error(`JAN lookup failed for ${parsed.jan}:`, error);
@@ -1157,6 +1158,7 @@ async function handleJanPrintButton(interaction) {
         braveToken: config.braveSearchApiKey,
         geminiApiKey: config.geminiApiKey,
         geminiModel: config.geminiModel,
+        upcItemDbEnabled: config.upcItemDbEnabled,
         cache
       });
       if (result && !result.doNotCache) await saveJanCache(config.janCachePath, cache).catch(() => {});

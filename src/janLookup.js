@@ -4,8 +4,9 @@ import { EscPosBuilder } from './escpos.js';
 
 // JAN (EAN) lookup: Yahoo! Shopping API v3 (jan_code direct search) as the
 // primary source, Rakuten Ichiba API (keyword=JAN, caption-verified) as a
-// fallback. Results are cached to a JSON file so repeat lookups are instant
-// and the free API quotas are not burned.
+// fallback. Overseas EAN/UPC codes additionally query the UPCitemdb trial
+// API (no key; exact-code product database). Results are cached to a JSON
+// file so repeat lookups are instant and the free API quotas are not burned.
 
 const CASE_SALE_PATTERN =
 /(?:[×xXｘ]\s*\d+|\d+\s*(?:本|個|袋|缶|箱|枚|パック)\s*(?:入り?|セット)|\d+本セット|ケース|まとめ買い|業務用)/;
@@ -558,7 +559,7 @@ return a.name.length - b.name.length;
 return {
 jan,
 name: representative.name,
-shortName: shortenProductName(representative.name, [brand]),
+shortName: shortenProductName(representative.name, [brand]) || representative.name,
 maker: brand || guessMakerFromName(representative.name) || '不明',
 price,
 source,
@@ -610,6 +611,101 @@ url: 'https://' + host + '/product/' + jan
 }];
 }
 return [];
+}
+
+// Overseas product codes: 13-digit EANs outside the Japanese 45/49
+// allocation (books/magazines/in-store codes classify differently and are
+// excluded) plus 12-digit UPC-A. Only these query UPCitemdb, so domestic
+// JAN lookups never spend the trial quota.
+export function isOverseasEan(jan) {
+const code = String(jan ?? '');
+if (code.length === 12) return classifyJanCode(code).kind.startsWith('UPC-A');
+if (code.length !== 13) return false;
+const prefix = Number(code.slice(0, 3));
+if ((prefix >= 980 && prefix <= 983) || prefix >= 990) return false;
+return classifyJanCode(code).kind.startsWith('EAN');
+}
+
+export function parseUpcItemDbHits(json, jan) {
+if (json?.code !== 'OK' || !Array.isArray(json.items)) return [];
+const ean13 = jan.length === 13 ? jan : '0' + jan;
+const upc12 = jan.length === 12 ? jan : (jan.startsWith('0') ? jan.slice(1) : '');
+const hits = [];
+for (const item of json.items) {
+const ean = String(item?.ean ?? '');
+const upc = String(item?.upc ?? '');
+// A present-but-different EAN means a different product, even if the
+// UPC field happens to match.
+if (ean && ean !== ean13) continue;
+if (!ean && upc !== upc12) continue;
+const name = String(item?.title ?? '').trim();
+if (!name) continue;
+const images = Array.isArray(item.images) ? item.images.map((value) => String(value ?? '')) : [];
+hits.push({
+name,
+// Offers carry stale foreign-currency prices, so no price is reported
+// rather than risk showing one as a yen retail price.
+price: NaN,
+brand: String(item.brand ?? '').trim(),
+productBrand: String(item.brand ?? '').trim(),
+imageUrl: images.find((value) => {
+try {
+const parsed = new URL(value);
+return parsed.protocol === 'https:' && parsed.hostname.includes('.');
+} catch {
+return false;
+}
+}) || '',
+url: ''
+});
+}
+return hits;
+}
+
+const UPCITEMDB_COOLDOWN_MS = 30 * 60 * 1000;
+let upcItemDbCooldownUntil = 0;
+export function upcItemDbCooldownRemainingMs(now = Date.now()) {
+return Math.max(0, upcItemDbCooldownUntil - now);
+}
+function noteUpcItemDbError(error) {
+if (/EXCEED_LIMIT|HTTP (403|429)/.test(String(error?.message ?? error))) {
+upcItemDbCooldownUntil = Date.now() + UPCITEMDB_COOLDOWN_MS;
+}
+}
+// The trial plan allows 6 lookups/minute, a sustained 1 per 10 seconds,
+// and a single concurrent connection, so requests run serially with
+// spacing instead of the 1/second throttle used for Yahoo/Rakuten.
+let upcItemDbQueue = Promise.resolve();
+let upcItemDbLastStartedAt = 0;
+
+export async function fetchUpcItemDbJan(jan, fetchJsonFn = null, minIntervalMs = 10000) {
+const run = upcItemDbQueue.then(async () => {
+if (upcItemDbCooldownRemainingMs() > 0) throw new Error('upcitemdb cooling down after a quota/rate failure');
+const wait = Math.max(0, upcItemDbLastStartedAt + minIntervalMs - Date.now());
+if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+// A request ahead in the queue may have tripped the cooldown meanwhile.
+if (upcItemDbCooldownRemainingMs() > 0) throw new Error('upcitemdb cooling down after a quota/rate failure');
+upcItemDbLastStartedAt = Date.now();
+const url = 'https://api.upcitemdb.com/prod/trial/lookup?upc=' + encodeURIComponent(jan);
+try {
+const json = fetchJsonFn
+? await fetchJsonFn(url)
+: await fetch(url, {
+headers: { Accept: 'application/json', 'User-Agent': 'discord-printer-bot-jan/1.0 (personal use)' },
+signal: AbortSignal.timeout(8000)
+}).then(async (response) => {
+if (!response.ok) throw new Error('HTTP ' + response.status + ' for api.upcitemdb.com');
+return response.json();
+});
+if (json?.code === 'EXCEED_LIMIT') throw new Error('EXCEED_LIMIT for api.upcitemdb.com');
+return parseUpcItemDbHits(json, jan);
+} catch (error) {
+noteUpcItemDbError(error);
+throw error;
+}
+});
+upcItemDbQueue = run.catch(() => {});
+return run;
 }
 
 async function fetchText(url) {
@@ -855,7 +951,7 @@ export async function fetchGeminiJan(jan, apiKey, options = {}) {
 }
 
 export async function lookupJan(jan, options = {}) {
-const { yahooAppId = '', rakutenAppId = '', braveToken = '', geminiApiKey = '', geminiModel = 'gemini-3.5-flash-lite', cache = null, fetchJsonFn, fetchTextFn, fetchGeminiFn } = options;
+const { yahooAppId = '', rakutenAppId = '', braveToken = '', geminiApiKey = '', geminiModel = 'gemini-3.5-flash-lite', upcItemDbEnabled = true, upcItemDbMinIntervalMs = 10000, cache = null, fetchJsonFn, fetchTextFn, fetchGeminiFn } = options;
 if (cache && cache[jan]) {
   if (String(cache[jan].source ?? '').startsWith('Gemini')) delete cache[jan];
   else return {...cache[jan], fromCache: true};
@@ -864,14 +960,14 @@ if (jan.length === 18) return lookupJan(jan.slice(0, 13), options);
 if (jan.length === 20 && classifyJanCode(jan.slice(0, 13)).kind.startsWith('通常のJAN')) return lookupJan(jan.slice(0, 13), options);
 
 let result = null;
-if (jan.startsWith('278')) {
+if (jan.length === 13 && jan.startsWith('278')) {
 const hits = await fetchIsdnJan(jan, fetchTextFn).catch(() => []);
 const isdnResult = buildResult(jan, hits, '同人誌DB（ISDN）');
 if (isdnResult && cache) cache[jan] = isdnResult;
 return isdnResult;
 }
-if (jan.length === 20 || jan.startsWith('192') || classifyJanCode(jan).kind.includes('インストア')) return null;
-if (jan.startsWith('978') || jan.startsWith('979')) {
+if (jan.length === 20 || (jan.length === 13 && jan.startsWith('192')) || classifyJanCode(jan).kind.includes('インストア')) return null;
+if (jan.length === 13 && (jan.startsWith('978') || jan.startsWith('979'))) {
 const hits = await fetchOpenBdJan(jan, fetchJsonFn).catch(() => []);
 result = buildResult(jan, hits, 'openBD（書誌情報）');
 if (!result) {
@@ -881,19 +977,22 @@ result = buildResult(jan, ndlHits, '国立国会図書館');
 }
 if (!result) {
 // All product sources run in parallel; the winner is picked by the
-// established priority Yahoo > Rakuten > Brave > Open Food Facts.
-const [yahooHits, rakutenHits, braveHits, offHits] = await Promise.all([
+// established priority Yahoo > Rakuten > Brave > Open Food Facts, with
+// UPCitemdb as the overseas-only last product source.
+const [yahooHits, rakutenHits, braveHits, offHits, upcHits] = await Promise.all([
 yahooAppId ? fetchYahooJan(jan, yahooAppId, fetchJsonFn).catch(() => []) : [],
 rakutenAppId ? fetchRakutenJan(jan, rakutenAppId, fetchJsonFn).catch(() => []) : [],
 braveToken ? fetchBraveJan(jan, braveToken, fetchJsonFn).catch(() => []) : [],
-fetchOpenFactsJan(jan, fetchJsonFn).catch(() => [])
+fetchOpenFactsJan(jan, fetchJsonFn).catch(() => []),
+upcItemDbEnabled && isOverseasEan(jan) ? fetchUpcItemDbJan(jan, fetchJsonFn, upcItemDbMinIntervalMs).catch(() => []) : []
 ]);
 result = buildResult(jan, yahooHits, 'Yahoo!ショッピング')
 ?? buildResult(jan, rakutenHits, '楽天市場')
 ?? buildResult(jan, braveHits, 'Brave検索')
-?? buildResult(jan, offHits, 'Open Food Facts');
+?? buildResult(jan, offHits, 'Open Food Facts')
+?? buildResult(jan, upcHits, 'UPCitemdb');
 if (result && result.maker === '不明') {
-const brand = offHits.find((hit) => hit.brand)?.brand ?? '';
+const brand = offHits.find((hit) => hit.brand)?.brand ?? upcHits.find((hit) => hit.brand)?.brand ?? '';
 if (brand) result = { ...result, maker: brand };
 }
 }
