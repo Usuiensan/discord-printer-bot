@@ -1104,8 +1104,10 @@ function buildJanInfoFields(jan, makerInfo = null) {
     fields.push({ name: '本体価格', value: '約' + book.price.toLocaleString('ja-JP') + '円', inline: true });
   }
   const decoded = decodeInstoreCode(jan);
-  if (decoded?.isDiscountLabel && decoded.basePrice) {
+  if (decoded?.isDiscountLabel && decoded.basePrice && decoded.discountRate) {
     fields.push({ name: '値引き内容（推定）', value: '元の価格 約' + decoded.basePrice.toLocaleString('ja-JP') + '円 → ' + decoded.discountRate + '%引きで 約' + decoded.finalPrice.toLocaleString('ja-JP') + '円（税抜きか税込かはバーコードからは分かりません）', inline: false });
+  } else if (decoded?.isDiscountLabel && decoded.basePrice) {
+    fields.push({ name: '値引き内容（推定）', value: '元の価格 約' + decoded.basePrice.toLocaleString('ja-JP') + '円（割引率はコードだけでは分かりません' + (decoded.discountDate ? '、先頭4桁は' + decoded.discountDate + 'の日付と推定' : '') + '）', inline: false });
   } else if (decoded?.isDiscountLabel) {
     fields.push({ name: '値引き内容（推定）', value: '元のJAN ' + decoded.baseJan + ' を ' + decoded.discountRate + '%引き', inline: false });
   } else if (decoded?.price) {

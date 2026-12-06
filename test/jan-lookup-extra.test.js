@@ -121,15 +121,18 @@ test('content quantities like tablets are not pack counts', () => {
   assert.equal(summary.median, 943);
 });
 
-test('24-digit discount code decodes rate and embedded in-store price', () => {
-  const code = '120638967152724628501982';
+test('24-digit discount code decodes date and embedded in-store price', () => {
+  // Label photo: printed as "1206 3896715 2710018801688", original
+  // price 168 yen, 20% off to 134 yen. The rate is not in the digits.
+  const code = '120638967152710018801688';
   assert.deepEqual(parseJanCode(code), { jan: code, checkDigitOk: true });
-  assert.equal(classifyJanCode(code).kind, '値引きコード（24桁・推定形式）');
+  assert.equal(classifyJanCode(code).kind, '値引きコード（24桁）');
   assert.deepEqual(decodeInstoreCode(code), {
     isDiscountLabel: true,
-    baseJan: '2724628501982',
-    basePrice: 198,
-    discountRate: 20,
-    finalPrice: 158
+    baseJan: '2710018801688',
+    basePrice: 168,
+    discountRate: null,
+    finalPrice: null,
+    discountDate: '12/06'
   });
 });
