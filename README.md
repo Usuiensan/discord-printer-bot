@@ -6,6 +6,26 @@
 Proxmox 上の Debian 13 standard CT だけで bot と USB プリンタ印刷を動かす構成は [PROXMOX.md](PROXMOX.md) を参照してください。
 ESC/POS、文字・画像、カット、状態監視、障害切り分けを横断した知見は [PRINTER_OPERATIONS.md](PRINTER_OPERATIONS.md) にまとめています。
 
+印刷backendは `PRINTER_BACKEND` で選びます。`windows` はWindowsの印刷キュー、`bridge` はWindows print bridge、`linux-usb` は `/dev/usb/lp0` 等への直接書き込み、`network` はraw TCP 9100等への直接送信、`epos` はePOS-Print HTTP/SOAPの `command` hex送信です。
+
+Wi-Fi接続のUB-R04等へraw TCPで送る場合:
+
+```env
+PRINTER_BACKEND=network
+NETWORK_PRINTER_HOST=192.168.68.104
+NETWORK_PRINTER_PORT=9100
+```
+
+プリンター側でePOS-Printを有効化して使う場合:
+
+```env
+PRINTER_BACKEND=epos
+EPOS_PRINTER_HOST=192.168.68.104
+EPOS_DEVICE_ID=local_printer
+```
+
+`network` と `epos` は送信前・監視時に状態確認を行います。印刷データ送信開始後の切断、タイムアウト、応答不明は二重印刷を避けるため自動再送しません。
+
 Linux 環境ではヘッダー画像と `!preview` の日本語表示用に VL Gothic を推奨します。管理者は Debian 側で `fonts-vlgothic` を入れ、`.env` に以下を設定してください。
 
 ```env
