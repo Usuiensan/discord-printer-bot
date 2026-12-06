@@ -63,6 +63,19 @@ test('case-only results use the dominant lot size instead of mixing lots', () =>
   assert.equal(summary.packUnit, '個');
 });
 
+test('a 6-can pack JAN keeps the 6-can price instead of the 24-can case price', () => {
+  assert.equal(extractPackCount('サッポロクラシック 350ml 6缶パック×4'), 24);
+  const summary = summarizePrices([
+    { name: 'サッポロクラシック 350ml 6缶パック', price: 1091 },
+    { name: 'サッポロクラシック 350ml×24缶 1ケース', price: 4364 },
+    { name: 'サッポロクラシック 350ml 6缶パック×4＝24缶', price: 4500 },
+    { name: 'サッポロクラシック 350ml 24缶ケース', price: 4200 }
+  ]);
+  assert.equal(summary.packCount, 6);
+  assert.equal(summary.median, 1091);
+  assert.equal(summary.count, 1);
+});
+
 test('maker comes from parentBrands, product brand is kept separate', () => {
   const hits = parseYahooHits({
     hits: [{
