@@ -509,7 +509,7 @@ return true;
 const storePrefixes = [
 'おうちでイオン イオンネットスーパー', 'イオンネットスーパー', 'おうちでイオン',
 '楽天市場', 'Yahoo!ショッピング', 'Amazon.co.jp', 'ヨドバシ.com', 'ビックカメラ.com',
-'セブンネットショッピング', 'LOHACO', 'アスクル', 'イトーヨーカドーネットスーパー'
+'セブンネットショッピング', 'LOHACO', 'アスクル', 'イトーヨーカドーネットスーパー', 'コストコ'
 ];
 const candidates = [];
 for (const [index, result] of results.entries()) {
@@ -526,8 +526,13 @@ let price = priceMatch ? Number(priceMatch[1].replace(/,/g, '')) : null;
 if (!Number.isFinite(price) || price < 10 || price > 1000000) price = null;
 const titleParts = rawTitle.split(/\s*[|｜]\s*/).filter(Boolean);
 let name = (titleParts[0] ?? '')
+.replace(/^Amazon\.co\.jp\s*[:：]\s*/i, '')
 .replace(/\s*[-–—]\s*(楽天市場|Yahoo!ショッピング|Amazon|ヨドバシ\.com|ビックカメラ\.com).*$/i, '')
+.replace(/\s*[:：]\s*(食品・飲料・お酒|Food, Beverages & Alcohol)\s*$/i, '')
+.replace(/\s*[:：]\s*[^:：]*(ショップ|通販|Yahoo!ショッピング).*$/i, '')
+.replace(/【\s*】/g, ' ')
 .replace(/^【[^】]*】\s*/g, '')
+.replace(/\s+/g, ' ')
 .trim();
 for (const prefix of storePrefixes) {
 if (name.startsWith(prefix)) name = name.slice(prefix.length).trim();
@@ -543,6 +548,8 @@ break;
 }
 let score = (exactInText ? 30 : 0) + (exactInUrl ? 20 : 0) + (price ? 10 : 0) - index;
 if (/商品情報|製品情報/.test(rawTitle)) score += 15;
+if (/[ぁ-んァ-ヶ一-龥]/.test(name)) score += 15;
+if (url.includes('/-/en/') || /Food, Beverages & Alcohol/.test(rawTitle)) score -= 25;
 if (brand) score += 10;
 if (/(新発売|お知らせ|プレスリリース|口コミ|レビュー|評判|ブログ|特売)/.test(rawTitle)) score -= 25;
 if (/(ケース|まとめ買い|業務用)/.test(name) || /[×xX]\s*\d+/.test(name)) score -= 8;
