@@ -54,3 +54,16 @@ test('reply for case-only JAN shows the case price first, then the unit price', 
   assert.match(reply, /ブランド：大塚製薬/);
   assert.ok(reply.indexOf('約3,126円') >= 0 && reply.indexOf('約3,126円') < reply.indexOf('1本あたり約130円'));
 });
+
+test('content quantities like tablets are not pack counts', () => {
+  assert.equal(extractPackCount('バファリンA 40錠 指定2類医薬品'), 1);
+  assert.equal(extractPackCount('正露丸 100粒'), 1);
+  assert.equal(extractPackCount('胃薬 30包'), 1);
+  const summary = summarizePrices([
+    { name: 'バファリンA 40錠', price: 943 },
+    { name: 'バファリンA 40錠 指定2類医薬品', price: 980 },
+    { name: '【指定第2類医薬品】バファリンA 40錠', price: 900 }
+  ]);
+  assert.equal(summary.singleOnly, true);
+  assert.equal(summary.median, 943);
+});
