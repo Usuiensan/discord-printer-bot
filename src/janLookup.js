@@ -177,8 +177,7 @@ return { kind: '18桁コード', detail: '' };
 }
 if (code.length === 24) {
 const tail = classifyJanCode(code.slice(11));
-const rate = Number(code.slice(1, 3));
-if (tail.kind.includes('インストア') && rate >= 1 && rate < 100) return { kind: '値引きコード（24桁・推定形式）', detail: '多分、割引率と元のインストアコードを組み合わせた値引きラベルのコードです。埋め込み価格と割引率を読み解きます。' };
+if (tail.kind.includes('インストア')) return { kind: '値引きコード（24桁）', detail: '日付（4桁）・登録番号らしき7桁・元のインストアコード13桁を組み合わせた値引きラベルのコードです。元の埋め込み価格は読めますが、割引率はコードだけでは分かりません。' };
 return { kind: '24桁コード', detail: '' };
 }
 if (code.length === 20) {
@@ -285,15 +284,16 @@ const code = String(jan ?? '');
 const checkTarget = code.length === 20 ? code.slice(0, 13) : code.length === 24 ? code.slice(11) : code;
 if ((code.length === 12 || code.length === 13 || code.length === 20 || code.length === 24) && !isValidJanCheckDigit(checkTarget)) return null;
 if (code.length === 24) {
-// Tentative layout from one sample (tax-included 213 yen bread, 20%
-// off): 1 + discount rate (2 digits) + 8 unknown digits + the original
-// 13-digit in-store code whose embedded price is 198 yen.
-const rate = Number(code.slice(1, 3));
+// Layout confirmed from a label photo, printed as
+// "1206 3896715 2710018801688": date (MMDD) + 7 unknown digits
+// (probably a discount registration number the POS looks up) + the
+// original 13-digit in-store code. The discount rate itself is not
+// readable from the digits: the "20" in 1206 is the date, not 20% off.
 const baseJan = code.slice(11);
-if (!rate || rate >= 100 || !classifyJanCode(baseJan).kind.includes('インストア')) return null;
+if (!classifyJanCode(baseJan).kind.includes('インストア')) return null;
 const basePrice = Number(baseJan.slice(8, 12));
 if (!basePrice) return null;
-return { isDiscountLabel: true, baseJan, basePrice, discountRate: rate, finalPrice: Math.round(basePrice * (100 - rate) / 100) };
+return { isDiscountLabel: true, baseJan, basePrice, discountRate: null, finalPrice: null, discountDate: code.slice(0, 2) + '/' + code.slice(2, 4) };
 }
 if (code.length === 20) {
 const head = code.slice(0, 13);
