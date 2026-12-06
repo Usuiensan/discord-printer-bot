@@ -67,8 +67,8 @@ async function loadZXing(){
   if(window.ZXingBrowser)return window.ZXingBrowser;
   if(!zxingPromise)zxingPromise=(async()=>{
     for(const src of [
-      'https://cdn.jsdelivr.net/npm/@zxing/browser@0.1.5/umd/index.min.js',
-      'https://unpkg.com/@zxing/browser@0.1.5/umd/index.min.js']){
+      'https://cdn.jsdelivr.net/npm/@zxing/browser@0.1.5/umd/zxing-browser.min.js',
+      'https://unpkg.com/@zxing/browser@0.1.5/umd/zxing-browser.min.js']){
       try{await loadScript(src);if(window.ZXingBrowser)return window.ZXingBrowser;}catch{}
     }
     return null;

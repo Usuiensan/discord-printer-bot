@@ -12,7 +12,7 @@ test('form is image-reading only, with photo decode fallback for iOS Chrome', ()
   // and a still-photo decode path exists when camera video is unavailable.
   assert.ok(!html.includes('このブラウザはバーコード読み取り未対応です'));
   assert.ok(html.includes('decodeFromImageUrl'));
-  assert.ok(html.includes('cdn.jsdelivr.net/npm/@zxing/browser'));
+  assert.ok(html.includes('cdn.jsdelivr.net/npm/@zxing/browser@0.1.5/umd/zxing-browser.min.js'));
   assert.ok(html.includes('バーコード写真から読み取る'));
 });
 
