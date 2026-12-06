@@ -123,6 +123,7 @@ return { kind: '18桁コード', detail: '' };
 if (code.length === 20) {
 const head = classifyJanCode(code.slice(0, 13));
 if (head.kind.includes('インストア')) return { kind: '値引きコード（上貼りシール）', detail: '多分、元のインストアコードに割引率を組み合わせた値引きラベルのコードです。埋め込み価格と割引率を読み解きます。' };
+if (head.kind.startsWith('通常のJAN')) return { kind: '値引きコード（上貼りシール）', detail: '元のJANに割引率を組み合わせた値引きラベルのコードです。元のJANで商品を照会します。' };
 return { kind: '20桁コード', detail: '' };
 }
 if (code.length === 13) {
@@ -206,11 +207,18 @@ export function decodeInstoreCode(jan) {
 const code = String(jan ?? '');
 if (code.length === 20) {
 const head = code.slice(0, 13);
-if (!classifyJanCode(head).kind.includes('インストア')) return null;
-const basePrice = Number(head.slice(8, 12));
+const headKind = classifyJanCode(head).kind;
 const rate = Number(code.slice(14, 19));
-if (!basePrice || !rate || rate >= 100) return null;
-return { isDiscountLabel: true, basePrice, discountRate: rate, finalPrice: Math.round(basePrice * (100 - rate) / 100) };
+if (!rate || rate >= 100) return null;
+if (headKind.includes('インストア')) {
+const basePrice = Number(head.slice(8, 12));
+if (!basePrice) return null;
+return { isDiscountLabel: true, baseJan: head, basePrice, discountRate: rate, finalPrice: Math.round(basePrice * (100 - rate) / 100) };
+}
+if (headKind.startsWith('通常のJAN')) {
+return { isDiscountLabel: true, baseJan: head, basePrice: null, discountRate: rate, finalPrice: null };
+}
+return null;
 }
 if (code.length === 12) return decodeInstoreCode('0' + code);
 if (code.length !== 13) return null;
@@ -592,6 +600,7 @@ export async function lookupJan(jan, options = {}) {
 const { yahooAppId = '', rakutenAppId = '', braveToken = '', cache = null, fetchJsonFn, fetchTextFn } = options;
 if (cache && cache[jan]) return {...cache[jan], fromCache: true};
 if (jan.length === 18) return lookupJan(jan.slice(0, 13), options);
+if (jan.length === 20 && classifyJanCode(jan.slice(0, 13)).kind.startsWith('通常のJAN')) return lookupJan(jan.slice(0, 13), options);
 
 let result = null;
 if (jan.startsWith('278')) {

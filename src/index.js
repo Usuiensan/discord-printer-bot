@@ -155,8 +155,9 @@ async function processJanLookup(message, parsed) {
   }
   const makerInfo = await resolveJanMakerInfo(parsed.jan, result, cache);
   if (!result) {
+    const isSpecialCode = !janInfo.cls.kind.startsWith('通常のJAN') && !janInfo.cls.kind.startsWith('EAN') && !janInfo.cls.kind.startsWith('UPC-A');
     const embed = new EmbedBuilder()
-      .setTitle('商品が見つかりませんでした')
+      .setTitle(isSpecialCode ? janInfo.cls.kind : '商品が見つかりませんでした')
       .setColor(0x718096)
       .addFields(buildJanInfoFields(parsed.jan, makerInfo).fields);
     const detail = janInfo.cls.kind.startsWith('通常のJAN')
@@ -180,6 +181,11 @@ async function processJanLookup(message, parsed) {
     .setColor(0x2b6cb0)
     .addFields(data.fields)
     .setFooter({ text: data.footer });
+  const discount = decodeInstoreCode(parsed.jan);
+  if (discount?.isDiscountLabel) {
+    const base = result.price?.median;
+    embed.addFields({ name: '値引き', value: discount.discountRate + '%引き' + (base ? '（割引後 約' + Math.round(base * (100 - discount.discountRate) / 100).toLocaleString('ja-JP') + '円）' : ''), inline: true });
+  }
   if (data.description) embed.setDescription(data.description);
   if (data.imageUrl) embed.setImage(data.imageUrl);
   if (data.url) embed.setURL(data.url);
@@ -1086,8 +1092,10 @@ function buildJanInfoFields(jan, makerInfo = null) {
     fields.push({ name: '本体価格', value: '約' + book.price.toLocaleString('ja-JP') + '円', inline: true });
   }
   const decoded = decodeInstoreCode(jan);
-  if (decoded?.isDiscountLabel) {
+  if (decoded?.isDiscountLabel && decoded.basePrice) {
     fields.push({ name: '値引き内容（推定）', value: '元の価格 約' + decoded.basePrice.toLocaleString('ja-JP') + '円 → ' + decoded.discountRate + '%引きで 約' + decoded.finalPrice.toLocaleString('ja-JP') + '円（税抜きか税込かはバーコードからは分かりません）', inline: false });
+  } else if (decoded?.isDiscountLabel) {
+    fields.push({ name: '値引き内容（推定）', value: '元のJAN ' + decoded.baseJan + ' を ' + decoded.discountRate + '%引き', inline: false });
   } else if (decoded?.price) {
     fields.push({ name: '埋め込み価格（推定）', value: '約' + decoded.price.toLocaleString('ja-JP') + '円（税抜きか税込かはバーコードからは分かりません）', inline: true });
   }
