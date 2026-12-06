@@ -167,7 +167,7 @@ async function processJanLookup(message, parsed) {
       .setColor(0x718096)
       .addFields(buildJanInfoFields(parsed.jan, makerInfo).fields);
     const detail = janInfo.cls.kind.startsWith('通常のJAN')
-      ? 'Yahoo!ショッピング／楽天市場に取扱いがない商品の可能性があります。'
+      ? '全ての引き先で商品を特定できませんでした。'
       : janInfo.cls.detail;
     if (detail) embed.setDescription(detail);
     const row = new ActionRowBuilder().addComponents(
