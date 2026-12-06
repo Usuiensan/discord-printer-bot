@@ -234,7 +234,7 @@ async function janLookupResponse(code) {
   }
   const result = await lookupJan(jan, {
     yahooAppId: botEnv.YAHOO_APP_ID || '', rakutenAppId: botEnv.RAKUTEN_APP_ID || '',
-    braveToken: botEnv.BRAVE_SEARCH_API_KEY || '',
+    braveToken: botEnv.BRAVE_SEARCH_API_KEY || '', retailEnabled: true,
   }).catch(() => null);
   if (!result) return { jan, kind, name: '', amount: null, priceNote: '商品が見つかりませんでした' };
   return { jan, kind, name: result.shortName || result.name || '', brand: result.maker || '',
