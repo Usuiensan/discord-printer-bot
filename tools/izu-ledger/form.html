@@ -28,10 +28,11 @@ small{color:#666}
 <div id="items"></div>
 <div id="itemsTotal"></div></div>
 
-<div class="card"><b>レシート写真・OCR</b><br>
-<small>写真から店名と合計を読み取ります。金額は必ず確認してください。</small>
+<div class="card"><b>レシート写真・AI認識</b><br>
+<small>写真から店名・合計・明細をAIで読み取ります（失敗時は端末内OCR）。金額は必ず確認してください。</small>
 <input id="photo" type="file" accept="image/*" capture="environment">
-<div id="ocrMsg"></div></div>
+<div id="ocrMsg"></div>
+<div id="aiCandidate"></div></div>
 
 <div class="card"><b>レシート風テキスト（Discord貼付用）</b>
 <textarea id="receiptText" rows="12" readonly></textarea>
@@ -170,7 +171,43 @@ $('barcodePhoto').onchange=async()=>{
   $('barcodePhoto').value='';
 };
 
-// ---- receipt OCR (browser-side Tesseract) ----
+// ---- receipt AI recognition (server relay), Tesseract fallback ----
+// Existing barcode items are never silently erased or duplicated: when
+// they exist, AI items are shown as a candidate to replace/append/ignore.
+let aiPendingItems=null;
+function applyAiItems(list,mode){
+  const mapped=list.map(i=>({jan:'',name:i.name,qty:i.qty,
+    unitPrice:i.unitPrice??(i.subtotal!=null?Math.round(i.subtotal/i.qty):0),
+    note:'AI認識'}));
+  items=mode==='replace'?mapped:items.concat(mapped);
+  aiPendingItems=null;$('aiCandidate').innerHTML='';
+  renderItems();
+}
+async function receiptAi(canvas){
+  const r=await api('/api/receipt-ai',{method:'POST',
+    headers:{'content-type':'application/json'},
+    body:JSON.stringify({image:canvas.toDataURL('image/jpeg',0.85)})});
+  const d=await r.json().catch(()=>null);
+  if(!r.ok||!d)throw new Error(d?.error||('HTTP '+r.status));
+  if(d.store)ocrStore=d.store;
+  if(d.total!=null)ocrTotal=d.total;
+  let note='';
+  if(d.discrepancy!=null)note=`（明細合計と${Math.abs(d.discrepancy).toLocaleString()}円差あり・要確認）`;
+  if(d.items?.length){
+    if(!items.length){applyAiItems(d.items,'replace');}
+    else{
+      aiPendingItems=d.items;
+      $('aiCandidate').innerHTML=`<p>AI明細${d.items.length}件を読み取りました。既存のバーコード明細${items.length}件があります。</p>
+      <button class="sub" id="aiReplace">AI明細で置き換え</button>
+      <button class="sub" id="aiAppend">AI明細を追加</button>
+      <button class="sub" id="aiIgnore">AI明細を使わない</button>`;
+      $('aiReplace').onclick=()=>applyAiItems(aiPendingItems,'replace');
+      $('aiAppend').onclick=()=>applyAiItems(aiPendingItems,'append');
+      $('aiIgnore').onclick=()=>{aiPendingItems=null;$('aiCandidate').innerHTML='';};
+    }
+  }
+  $('ocrMsg').textContent=`AI認識: 店名=${ocrStore||'不明'} 合計=${ocrTotal!=null?ocrTotal.toLocaleString()+'円':'不明'}${note}（要確認）`;
+}
 $('photo').onchange=async()=>{
   const file=$('photo').files[0];if(!file)return;
   const img=await createImageBitmap(file);
@@ -178,7 +215,9 @@ $('photo').onchange=async()=>{
   const canvas=document.createElement('canvas');
   canvas.width=img.width*scale;canvas.height=img.height*scale;
   canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height);
-  $('ocrMsg').textContent='OCR中…';
+  $('ocrMsg').textContent='AI認識中…';
+  try{await receiptAi(canvas);$('photo').value='';return;}
+  catch(e){$('ocrMsg').textContent='AI認識失敗（'+e.message+'）。端末内OCRへ切り替えます…';}
   try{
     const {data}=await Tesseract.recognize(canvas,'jpn+eng');
     const text=data.text;
@@ -195,8 +234,9 @@ $('photo').onchange=async()=>{
       if(nums.length)total=Math.max(...nums);}
     if(store)ocrStore=store.slice(0,40);
     if(total)ocrTotal=total;
-    $('ocrMsg').textContent=`OCR結果: 店名=${ocrStore||'不明'} 合計=${ocrTotal?ocrTotal.toLocaleString()+'円':'不明'}（要確認）`;
+    $('ocrMsg').textContent=`端末内OCR結果: 店名=${ocrStore||'不明'} 合計=${ocrTotal?ocrTotal.toLocaleString()+'円':'不明'}（要確認）`;
   }catch(e){$('ocrMsg').textContent='OCR失敗: '+e.message;}
+  $('photo').value='';
 };
 
 function buildReceiptText(){
@@ -205,9 +245,14 @@ function buildReceiptText(){
   if(ocrStore&&items.length)lines.push('----------------');
   for(const i of items)lines.push(`${i.name} ${i.unitPrice.toLocaleString()}円×${i.qty}＝${(i.qty*i.unitPrice).toLocaleString()}円`);
   const itemsTotal=items.reduce((sum,i)=>sum+i.qty*i.unitPrice,0);
-  const total=items.length?itemsTotal:(ocrTotal||0);
   if(items.length)lines.push('----------------');
-  lines.push(`合計：${total.toLocaleString()}円`,'```');
+  if(items.length&&ocrTotal!=null&&ocrTotal!==itemsTotal){
+    lines.push(`明細合計：${itemsTotal.toLocaleString()}円`);
+    lines.push(`合計（レシート）：${ocrTotal.toLocaleString()}円`,'```');
+  }else{
+    const total=items.length?itemsTotal:(ocrTotal||0);
+    lines.push(`合計：${total.toLocaleString()}円`,'```');
+  }
   return lines.join('\n');
 }
 $('genText').onclick=()=>{$('receiptText').value=buildReceiptText();};

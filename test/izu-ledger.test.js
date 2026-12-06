@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { summarize, buildSlipBytes, matchSecretPath, sheetCsvRow } from '../tools/izu-ledger/server.mjs';
+import { summarize, buildSlipBytes, matchSecretPath, sheetCsvRow, sanitizeReceiptAi } from '../tools/izu-ledger/server.mjs';
 
 test('form is image-reading only, with photo decode fallback for iOS Chrome', () => {
   const html = readFileSync(new URL('../tools/izu-ledger/form.html', import.meta.url), 'utf8');
@@ -61,4 +61,42 @@ test('sheetCsvRow emits one IMPORTDATA row and blocks formula injection', () => 
   assert.equal(sheetCsvRow('明治 果汁グミ', 158), '"明治 果汁グミ",158\n');
   assert.equal(sheetCsvRow('=IMPORTDATA("x")', null), `"'=IMPORTDATA(""x"")",\n`);
   assert.equal(sheetCsvRow('', null), '"",\n');
+});
+
+test('sanitizeReceiptAi keeps printed total separate from item sum', () => {
+  const r = sanitizeReceiptAi({ store: 'スーパーあおぞら 伊東店', date: '2027-01-09 16:42', total: 3307,
+    items: [
+      { name: '牛乳 1000ml', unitPrice: 198, qty: 1, subtotal: 198 },
+      { name: '卵 10個入', unitPrice: 258, qty: 2, subtotal: 516 },
+      { name: '鶏もも肉', unitPrice: 1280, qty: 1, subtotal: 1280 },
+      { name: 'ビール 350ml', unitPrice: 178, qty: 6, subtotal: 1068 },
+    ] });
+  assert.equal(r.store, 'スーパーあおぞら 伊東店');
+  assert.equal(r.total, 3307);
+  assert.equal(r.itemsSum, 3062);
+  assert.equal(r.discrepancy, 245);
+});
+
+test('sanitizeReceiptAi rejects junk and never invents values', () => {
+  assert.equal(sanitizeReceiptAi(null), null);
+  const r = sanitizeReceiptAi({ store: 42, date: 'yesterday', total: 'abc',
+    items: [{ name: '', unitPrice: 100, qty: 1 }, { name: '値引き', unitPrice: -50, qty: 0, subtotal: -50 },
+      { name: '謎', unitPrice: null, qty: 99999, subtotal: null }] });
+  assert.equal(r.store, '');
+  assert.equal(r.date, null);
+  assert.equal(r.total, null);
+  assert.equal(r.items.length, 2);
+  assert.equal(r.items[0].unitPrice, -50);
+  assert.equal(r.items[1].unitPrice, null);
+  assert.equal(r.itemsSum, null);
+  assert.equal(r.discrepancy, null);
+});
+
+test('form tries AI recognition first and keeps Tesseract fallback', () => {
+  const html = readFileSync(new URL('../tools/izu-ledger/form.html', import.meta.url), 'utf8');
+  assert.ok(html.includes('/api/receipt-ai'));
+  assert.ok(html.includes('AI明細で置き換え'));
+  assert.ok(html.includes('AI明細を追加'));
+  assert.ok(html.includes('Tesseract.recognize'));
+  assert.ok(html.indexOf('receiptAi(canvas)') < html.indexOf('Tesseract.recognize'));
 });
