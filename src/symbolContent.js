@@ -51,9 +51,16 @@ const ONE_D_TYPES = new Set([
 ]);
 const ROTATED_BARCODE_MAX_LENGTH_DOTS = 2048;
 
+export const SYMBOL_MARKER_RE = /^\u0000SYMBOL(\d+)\u0000$/;
+export const SYMBOL_MARKERS_RE = /\u0000SYMBOL\d+\u0000/g;
+
+export function symbolMarker(index) {
+  return `\u0000SYMBOL${index}\u0000`;
+}
+
 export async function buildSymbolPrintJob(commands, config, options = {}) {
   const items = Array.isArray(commands) ? commands : [commands];
-  const printer = new EscPosBuilder({ widthDots: config.printWidthDots });
+  const printer = new EscPosBuilder({ widthDots: config.printWidthDots, rotate180: config.printRotate180 });
   const warnings = [];
 
   if (options.requestedBy) printer.line(options.requestedBy);
@@ -212,6 +219,7 @@ export function parseSymbolMessageCommands(content, prefix = '!') {
 export function extractSymbolMessageCommands(content, prefix = '!') {
   const commands = [];
   const textLines = [];
+  const markedLines = [];
   const lines = String(content ?? '').split(/\r?\n/);
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index];
@@ -231,15 +239,18 @@ export function extractSymbolMessageCommands(content, prefix = '!') {
           command.data = `${command.data}${continuation.map((value) => `\n${value}`).join('')}`;
         }
       }
+      markedLines.push(symbolMarker(commands.length));
       commands.push(command);
     } else {
       textLines.push(line);
+      markedLines.push(line);
     }
   }
 
   return {
     commands,
-    text: textLines.join('\n')
+    text: textLines.join('\n'),
+    markedText: markedLines.join('\n')
   };
 }
 
@@ -589,7 +600,7 @@ function parseGs1ApplicationIdentifiers(value) {
 // Length rules cover the common GS1 identification, date, measurement,
 // logistics and internal-company AIs. Unknown AIs are rejected because a wrong
 // fixed/variable decision would place FNC1 incorrectly and change the payload.
-function gs1AiRule(ai) {
+export function gs1AiRule(ai) {
   const fixed = new Map([
     ['00', 18], ['01', 14], ['02', 14], ['11', 6], ['12', 6], ['13', 6],
     ['15', 6], ['16', 6], ['17', 6], ['20', 2], ['402', 17],

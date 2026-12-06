@@ -4,6 +4,7 @@ import {
   ButtonBuilder,
   ButtonStyle,
   Client,
+  EmbedBuilder,
   Events,
   GatewayIntentBits,
   MessageFlags,
@@ -26,11 +27,14 @@ import {
   splitDiscordText,
   trimChatHistory
 } from './localLlm.js';
-import { checkPrinterProblems, repairPrinterConnection, sendRawToPrinter, verifyPrinterCanBeEjected } from './printer.js';
+import { checkPrinterProblems, isPrintInProgress, repairPrinterConnection, sendRawToPrinter, verifyPrinterCanBeEjected } from './printer.js';
+import { startPrintServer } from './printServer.js';
 import { createPrinterMonitorTracker, shouldPausePrinterMonitor } from './printerMonitor.js';
+import { createPrintBatcher } from './printBatcher.js';
 import { isOwnBotMessage } from './messageFilters.js';
 import { withErrorMention, withSilentFlags } from './discordMessageOptions.js';
 import { acknowledgeSlotInteraction, buildSlotMessage, drawSlot } from './slot.js';
+import { buildJanEmbedData, buildJanLabelBytes, classifyJanCode, decodeBookCode, decodeInstoreCode, decodeMagazineCode, expectedCheckDigit, gs1Country, fetchMakerOwner, formatJanReply, isValidJanCheckDigit, loadJanCache, lookupJan, makerCodeOf, parseJanCodes, saveJanCache } from './janLookup.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SEQUENCE_STATE_PATH = join(__dirname, '..', 'run', 'print-sequence.json');
@@ -73,6 +77,145 @@ const aiChatQueues = new Map();
 const activeAiJobs = new Map();
 const aiDeepRetryContexts = new Map();
 const watchedChannelIds = new Set(config.channelIds ?? [config.channelId]);
+const janLookupChannelIds = new Set(config.janLookupChannelIds ?? []);
+let janCache = null;
+
+async function ensureJanCache() {
+  if (!janCache) {
+    janCache = await loadJanCache(config.janCachePath);
+  }
+  return janCache;
+}
+
+let janSaveChain = Promise.resolve();
+function saveJanCacheQueued(cache) {
+  janSaveChain = janSaveChain.then(() => saveJanCache(config.janCachePath, cache)).catch(() => {});
+  return janSaveChain;
+}
+const janLookupQueue = [];
+let janLookupActive = 0;
+const JAN_LOOKUP_MAX_CONCURRENT = 3;
+function enqueueJanLookup(job) {
+  janLookupQueue.push(job);
+  void pumpJanLookupQueue();
+}
+async function pumpJanLookupQueue() {
+  if (janLookupActive >= JAN_LOOKUP_MAX_CONCURRENT) return;
+  const job = janLookupQueue.shift();
+  if (!job) return;
+  janLookupActive += 1;
+  try {
+    await job();
+  } catch (error) {
+    console.error('JAN lookup job failed:', error);
+  }
+  janLookupActive -= 1;
+  void pumpJanLookupQueue();
+}
+
+async function handleJanLookupMessage(message) {
+  const parsedList = parseJanCodes(message.content ?? '');
+  if (parsedList.length === 0) return;
+  if (!parsedList.some((parsed) => parsed.checkDigitOk)) {
+    for (const parsed of parsedList) await processJanLookup(message, parsed);
+    return;
+  }
+  await addReaction(message, '🔍');
+  enqueueJanLookup(async () => {
+    for (const parsed of parsedList) {
+      await processJanLookup(message, parsed);
+    }
+    await addReaction(message, '✅');
+  });
+}
+
+async function processJanLookup(message, parsed) {
+  const replySilent = (content) =>
+    message.reply(withSilentFlags({ content, allowedMentions: { parse: [] } })).catch(() => {});
+  const janInfo = buildJanInfoFields(parsed.jan, { code: makerCodeOf(parsed.jan), owner: '' });
+  if (!parsed.checkDigitOk) {
+    const embed = new EmbedBuilder()
+      .setTitle('チェックデジットが合いません')
+      .setColor(0xc53030)
+      .setDescription('末尾の数字が計算と一致しません。数字を確認してください。' + (janInfo.cls.detail ? '\n' + janInfo.cls.detail : ''))
+      .addFields(janInfo.fields);
+    await message.reply(withSilentFlags({ embeds: [embed], allowedMentions: { parse: [] } })).catch(() => {});
+    return;
+  }
+  const cache = await ensureJanCache();
+  const wasCached = Boolean(cache[parsed.jan]);
+  const result = await lookupJan(parsed.jan, {
+    yahooAppId: config.yahooAppId,
+    rakutenAppId: config.rakutenAppId,
+    braveToken: config.braveSearchApiKey,
+    geminiApiKey: config.geminiApiKey,
+    geminiModel: config.geminiModel,
+    upcItemDbEnabled: config.upcItemDbEnabled,
+    aeonEnabled: true,
+    cache
+  }).catch((error) => {
+    console.error(`JAN lookup failed for ${parsed.jan}:`, error);
+    return null;
+  });
+  if ((result && !wasCached && !result.doNotCache) || (wasCached && !cache[parsed.jan])) {
+    await saveJanCacheQueued(cache);
+  }
+  const makerInfo = await resolveJanMakerInfo(parsed.jan, result, cache);
+  if (!result) {
+    const isSpecialCode = !janInfo.cls.kind.startsWith('通常のJAN');
+    const embed = new EmbedBuilder()
+      .setTitle(isSpecialCode ? janInfo.cls.kind : '商品が見つかりませんでした')
+      .setColor(0x718096)
+      .addFields(buildJanInfoFields(parsed.jan, makerInfo).fields);
+    const detail = janInfo.cls.kind.startsWith('通常のJAN')
+      ? '全ての引き先で商品を特定できませんでした。'
+      : janInfo.cls.detail;
+    if (detail) embed.setDescription(detail);
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId('jan:print:' + parsed.jan)
+        .setLabel('バーコード印刷')
+        .setEmoji('🏷️')
+        .setStyle(ButtonStyle.Primary)
+    );
+    if (makerInfo?.code && !makerInfo.owner) row.addComponents(gs1LinkButton(parsed.jan));
+    await message.reply(withSilentFlags({ embeds: [embed], components: [row], allowedMentions: { parse: [] } })).catch(() => {});
+    return;
+  }
+  const data = buildJanEmbedData(result, makerInfo);
+  const embed = new EmbedBuilder()
+    .setTitle(data.title)
+    .setColor(0x2b6cb0)
+    .addFields(data.fields)
+    .setFooter({ text: data.footer });
+  const discount = decodeInstoreCode(parsed.jan);
+  if (discount?.isDiscountLabel) {
+    const base = result.price?.median;
+    embed.addFields({ name: '値引き', value: discount.discountRate + '%引き' + (base ? '（割引後 約' + Math.round(base * (100 - discount.discountRate) / 100).toLocaleString('ja-JP') + '円）' : ''), inline: true });
+  }
+  if (data.description) embed.setDescription(data.description);
+  if (data.imageUrl) embed.setImage(data.imageUrl);
+  if (data.url) embed.setURL(data.url);
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('jan:print:' + result.jan)
+      .setLabel('バーコード印刷')
+      .setEmoji('🏷️')
+      .setStyle(ButtonStyle.Primary)
+  );
+  if (makerInfo?.code && !makerInfo.owner) row.addComponents(gs1LinkButton(result.jan));
+  await message
+    .reply(withSilentFlags({ embeds: [embed], components: [row], allowedMentions: { parse: [] } }))
+    .catch(async () => {
+      await replySilent(formatJanReply(result));
+    });
+}
+const printBatcher = createPrintBatcher({
+  quietMs: config.printMergeQuietMs,
+  maxMs: config.printMergeMaxMs,
+  maxMessages: config.printMergeMaxMessages,
+  onFlush: (messages) => enqueuePrintBatch(messages)
+});
 
 function enqueuePrint(message) {
   enqueuePrintJob(message, 'message', async () => {
@@ -123,6 +266,77 @@ function enqueuePrint(message) {
       console.log(`Printed message ${message.id} from ${message.author.tag}`);
     }
   });
+}
+
+function enqueuePrintBatch(messages) {
+  const firstMessage = messages[0];
+  enqueuePrintJob(firstMessage, 'message-batch', async () => {
+    const jobs = [];
+    let printNumber = null;
+    const firstTemplateOptions = parsePrintTemplateOptions(firstMessage.content ?? '', config.messageCommandPrefix);
+    const firstOmitHeader = firstTemplateOptions.omitHeader || shouldOmitHeader(firstMessage);
+    if (!firstOmitHeader) printNumber = await peekNextPrintNumber();
+
+    for (const [index, message] of messages.entries()) {
+      const templateOptions = parsePrintTemplateOptions(message.content ?? '', config.messageCommandPrefix);
+      const omitHeader = index > 0 || templateOptions.omitHeader || shouldOmitHeader(message);
+      const job = await buildPrintJob(message, config, {
+        printHeader: !omitHeader,
+        omitHeader,
+        omitCut: index < messages.length - 1,
+        printNumber: index === 0 ? printNumber : null
+      });
+      jobs.push({ message, job });
+    }
+
+    let retryNotified = false;
+    await sendRawToPrinter(
+      Buffer.concat(jobs.map(({ job }) => job.bytes)),
+      config.printerName,
+      {
+        ...config,
+        onRetry: async (retry) => {
+          if (retryNotified) return;
+          retryNotified = true;
+          for (const { message } of jobs) await markPrintRetry(message, retry);
+        }
+      }
+    );
+
+    const firstJob = jobs[0]?.job;
+    if (printNumber && (firstJob?.usesPrintNumber ?? true)) await commitPrintNumber(printNumber);
+    if (jobs.some(({ job }) => job.updatesMergeState ?? true)) {
+      const lastMessage = jobs.at(-1).message;
+      lastPrintedMessage = {
+        authorId: lastMessage.author.id,
+        channelId: lastMessage.channelId,
+        createdTimestamp: lastMessage.createdTimestamp
+      };
+    }
+
+    for (const { message, job } of jobs) {
+      if (job.warnings.length > 0) {
+        await markPrintWarning(message, job.warnings, job.printImages ?? []);
+      } else {
+        await markPrintSuccess(message, hasNearEndWarning());
+      }
+      console.log(`Printed message ${message.id} from ${message.author.tag}`);
+    }
+  }, {
+    onFailure: async (error) => {
+      for (const message of messages) await markPrintFailure(message, error.message);
+    }
+  });
+}
+
+function enqueueMessagePrint(message) {
+  const templateOptions = parsePrintTemplateOptions(message.content ?? '', config.messageCommandPrefix);
+  if (templateOptions.copies > 1) {
+    printBatcher.flush(message);
+    enqueuePrint(message);
+    return;
+  }
+  printBatcher.add(message);
 }
 
 function enqueueMemberJoinPrint(member) {
@@ -412,12 +626,34 @@ client.once(Events.ClientReady, async (readyClient) => {
   console.log(`Printer: ${config.printerName}`);
   console.log(`OPOS status: ${config.oposStatusEnabled ? `enabled (${config.oposLogicalName || 'no logical name'})` : 'disabled'}`);
   await registerCommands(readyClient);
+  await startEmbeddedPrintServer();
   startPrinterMonitor(readyClient);
 });
+
+async function startEmbeddedPrintServer() {
+  if (!config.printServerEnabled) return;
+  try {
+    await startPrintServer({
+      host: config.printServerHost,
+      port: config.printServerPort,
+      token: config.printServerToken,
+      print: async (bytes) => {
+        await sendRawToPrinter(bytes, config.printerName, config);
+        printerMonitorPausedUntil = Date.now() + config.printerMonitorPostPrintPauseMs;
+      }
+    });
+  } catch (error) {
+    console.error(`Failed to start embedded print server on http://${config.printServerHost}:${config.printServerPort}:`, error);
+  }
+}
 
 client.on(Events.MessageCreate, async (message) => {
   if (isOwnBotMessage(message)) {
     console.log(`Ignored own bot message ${message.id} from ${message.author.tag}`);
+    return;
+  }
+  if (janLookupChannelIds.has(message.channelId)) {
+    await handleJanLookupMessage(message);
     return;
   }
   if (!isWatchedChannelMessage(message)) {
@@ -468,7 +704,7 @@ client.on(Events.MessageCreate, async (message) => {
     return;
   }
 
-  enqueuePrint(message);
+  enqueueMessagePrint(message);
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
@@ -488,6 +724,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
     if (interaction.commandName === 'fix') {
       await handleFixCommand(interaction);
     }
+    return;
+  }
+  if (interaction.isButton() && interaction.customId.startsWith('jan:print:')) {
+    await handleJanPrintButton(interaction);
     return;
   }
   if (!interaction.isButton() || !interaction.customId.startsWith('ai:')) return;
@@ -839,6 +1079,127 @@ async function registerCommands(readyClient) {
   }
 }
 
+function buildJanInfoFields(jan, makerInfo = null) {
+  const cls = classifyJanCode(jan);
+  const checkTarget = jan.length === 24 ? jan.slice(11) : jan.length === 20 || jan.length === 18 ? jan.slice(0, 13) : jan;
+  const ok = isValidJanCheckDigit(checkTarget);
+  const fields = [
+    { name: 'JAN', value: jan, inline: true },
+    { name: 'チェックデジット', value: ok ? '✓ 一致' : '✗ 不一致（' + (jan.length === 12 && /^(45|49)/.test(jan) ? '12桁として計算した場合は末尾は ' + expectedCheckDigit(jan) : '末尾は ' + expectedCheckDigit(checkTarget) + ' が正しい') + '）', inline: true },
+    { name: 'コード種別', value: cls.kind, inline: true }
+  ];
+  const country = gs1Country(jan);
+  if (country && country !== '日本') {
+    fields.push({ name: '発行国（GS1）', value: country, inline: true });
+  }
+  const magazine = decodeMagazineCode(jan);
+  if (magazine) {
+    fields.push({ name: '雑誌コード', value: magazine.magazineCode, inline: true });
+    fields.push({ name: '発行', value: magazine.year + '年 ' + Number(magazine.issue) + '月号（' + magazine.format + '）', inline: true });
+    if (magazine.price) fields.push({ name: '本体価格', value: '約' + magazine.price.toLocaleString('ja-JP') + '円', inline: true });
+  }
+  const book = decodeBookCode(jan);
+  if (book) {
+    fields.push({ name: '書籍分類', value: book.classification, inline: true });
+    fields.push({ name: '本体価格', value: '約' + book.price.toLocaleString('ja-JP') + '円', inline: true });
+  }
+  const decoded = decodeInstoreCode(jan);
+  if (decoded?.isDiscountLabel && decoded.basePrice && decoded.discountRate) {
+    fields.push({ name: '値引き内容（推定）', value: '元の価格 約' + decoded.basePrice.toLocaleString('ja-JP') + '円 → ' + decoded.discountRate + '%引きで 約' + decoded.finalPrice.toLocaleString('ja-JP') + '円' + (decoded.discountTypeCode ? '（値引き処理種別コード ' + decoded.discountTypeCode + (decoded.discountDate ? '、値引き日 ' + decoded.discountDate : '') + '）' : '（税抜きか税込かはバーコードからは分かりません）'), inline: false });
+  } else if (decoded?.isDiscountLabel && decoded.basePrice) {
+    fields.push({ name: '値引き内容（推定）', value: '元の価格 約' + decoded.basePrice.toLocaleString('ja-JP') + '円（値引き処理種別コード ' + (decoded.discountTypeCode ?? '不明') + ' の割引率は未登録' + (decoded.discountDate ? '、値引き日 ' + decoded.discountDate : '') + '）', inline: false });
+  } else if (decoded?.isDiscountLabel) {
+    fields.push({ name: '値引き内容（推定）', value: '元のJAN ' + decoded.baseJan + ' を ' + decoded.discountRate + '%引き', inline: false });
+  } else if (decoded?.price) {
+    fields.push({ name: '埋め込み価格（推定）', value: '約' + decoded.price.toLocaleString('ja-JP') + '円（税抜きか税込かはバーコードからは分かりません）', inline: true });
+  }
+  if (makerInfo?.code) {
+    fields.push({ name: 'メーカーコード', value: makerInfo.code + (makerInfo.owner ? '（持ち主：' + makerInfo.owner + '）' : ''), inline: false });
+  }
+  return { cls, fields };
+}
+
+function gs1LinkButton(jan) {
+  return new ButtonBuilder()
+    .setLabel('GS1でメーカー確認')
+    .setStyle(ButtonStyle.Link)
+    .setURL('https://www.gs1.org/services/verified-by-gs1?gtin=' + jan);
+}
+
+async function resolveJanMakerInfo(jan, result, cache) {
+  if (jan.length === 20 || jan.length === 24 || jan.length === 18 || jan.startsWith('192') || classifyJanCode(jan).kind.includes('インストア')) return null;
+  const code = makerCodeOf(jan);
+  if (!code) return null;
+  if (result?.maker && result.maker !== '不明') return { code, owner: result.maker };
+  const cacheKey = 'owner:' + code;
+  if (cache && typeof cache[cacheKey] === 'string') return { code, owner: cache[cacheKey] };
+  const owner = /^(45|49)/.test(jan) ? await fetchMakerOwner(code, config.braveSearchApiKey).catch(() => '') : '';
+  if (owner && cache) {
+    cache[cacheKey] = owner;
+    await saveJanCache(config.janCachePath, cache).catch(() => {});
+  }
+  return { code, owner };
+}
+async function handleJanPrintButton(interaction) {
+  const jan = interaction.customId.slice('jan:print:'.length);
+  const flags = MessageFlags.Ephemeral | MessageFlags.SuppressNotifications;
+  const reference = await interaction.message.fetchReference().catch(() => null);
+  if (reference && reference.author.id !== interaction.user.id) {
+    await interaction.reply({ content: 'このボタンは投稿者だけが操作できます。', flags });
+    return;
+  }
+  // NOTE: deferred replies drop the SuppressNotifications flag
+  // (see test/silent-messages.test.js), so ack first, then edit the reply.
+  await interaction.reply({ content: '印刷しています…', flags });
+  try {
+    const cache = await ensureJanCache();
+    let result = cache[jan] ?? null;
+    if (result?.source?.startsWith('Gemini')) {
+      delete cache[jan];
+      result = null;
+    }
+    if (!result) {
+      result = await lookupJan(jan, {
+        yahooAppId: config.yahooAppId,
+        rakutenAppId: config.rakutenAppId,
+        braveToken: config.braveSearchApiKey,
+        geminiApiKey: config.geminiApiKey,
+        geminiModel: config.geminiModel,
+        upcItemDbEnabled: config.upcItemDbEnabled,
+        aeonEnabled: true,
+        cache
+      });
+      if (result && !result.doNotCache) await saveJanCache(config.janCachePath, cache).catch(() => {});
+    }
+    if (!result) {
+      const cls = classifyJanCode(jan);
+      result = {
+        jan,
+        name: cls.kind,
+        shortName: cls.kind,
+        maker: '不明',
+        price: null,
+        source: '',
+        imageUrl: '',
+        url: ''
+      };
+    }
+    let imageBuffer = null;
+    if (result.imageUrl) {
+      imageBuffer = await fetch(result.imageUrl, { signal: AbortSignal.timeout(8000) })
+        .then(async (response) => (response.ok ? Buffer.from(await response.arrayBuffer()) : null))
+        .catch(() => null);
+    }
+    const bytes = await buildJanLabelBytes(result, imageBuffer, config.printWidthDots);
+    await sendRawToPrinter(bytes, config.printerName, config);
+    printerMonitorPausedUntil = Date.now() + config.printerMonitorPostPrintPauseMs;
+    await interaction.editReply({ content: '印刷しました：' + result.shortName });
+  } catch (error) {
+    console.error('JAN label print failed:', error);
+    await interaction.editReply({ content: '印刷に失敗しました：' + error.message });
+  }
+}
+
 async function handleSlotCommand(interaction) {
   if (printerEjected) {
     await interaction.reply({
@@ -878,7 +1239,13 @@ async function handleDrawerOpenCommand(interaction) {
   }
 
   try {
-    await interaction.deferReply({ flags: MessageFlags.SuppressNotifications });
+    // Reply first with the silent flag in place: SuppressNotifications is
+    // ignored on deferred replies, so the placeholder must be a real reply.
+    await interaction.reply({
+      content: 'ドロワーを開いています…',
+      flags: MessageFlags.SuppressNotifications,
+      allowedMentions: { repliedUser: false }
+    });
     const eventInfo = {
       id: `drawer-${interaction.id}`,
       author: interaction.user,
@@ -924,7 +1291,12 @@ async function handleEjectCommand(interaction) {
   }
 
   try {
-    await interaction.deferReply({ flags: MessageFlags.SuppressNotifications });
+    // Reply first with the silent flag in place (ignored on deferred replies).
+    await interaction.reply({
+      content: 'プリンターの取り外し準備をしています…',
+      flags: MessageFlags.SuppressNotifications,
+      allowedMentions: { repliedUser: false }
+    });
     if (printerEjected) {
       await interaction.editReply('プリンターはすでに取り外し準備済みです。');
       return;
@@ -956,7 +1328,12 @@ async function handleFixCommand(interaction) {
   }
 
   try {
-    await interaction.deferReply({ flags: MessageFlags.SuppressNotifications });
+    // Reply first with the silent flag in place (ignored on deferred replies).
+    await interaction.reply({
+      content: 'プリンター接続を復旧しています…',
+      flags: MessageFlags.SuppressNotifications,
+      allowedMentions: { repliedUser: false }
+    });
     const result = await repairPrinterConnection(config.printerName, config);
     printerEjected = false;
     printerMonitorPausedUntil = 0;
@@ -1190,6 +1567,7 @@ function startPrinterMonitor(readyClient) {
 async function checkAndNotifyPrinterStatus(readyClient) {
   if (printerEjected) return;
   if (printerMonitorRunning) return;
+  if (isPrintInProgress()) return;
   if (shouldPausePrinterMonitor({
     queuedPrintCount,
     pausedUntil: printerMonitorPausedUntil

@@ -1,0 +1,1251 @@
+import { readFile, writeFile, mkdir} from 'node:fs/promises';
+import { dirname } from 'node:path';
+import { EscPosBuilder } from './escpos.js';
+
+// JAN (EAN) lookup: Yahoo! Shopping API v3 (jan_code direct search) as the
+// primary source, Rakuten Ichiba API (keyword=JAN, caption-verified) as a
+// fallback. Overseas EAN/UPC codes additionally query the UPCitemdb trial
+// API (no key; exact-code product database). Results are cached to a JSON
+// file so repeat lookups are instant and the free API quotas are not burned.
+
+const CASE_SALE_PATTERN =
+/(?:[×xXｘ]\s*\d+|\d+\s*(?:本|個|袋|缶|箱|枚|パック)\s*(?:入り?|セット)|\d+本セット|ケース|まとめ買い|業務用)/;
+
+const PROMO_PHRASES = [
+'送料無料', '送料込み', '期間限定', '数量限定', 'お買い得', 'ポイント消化',
+'あす楽', '即日発送', '新品', '未開封', '正規品', '国内正規品'
+];
+
+export function normalizeJanInput(text) {
+const digits = String(text?? '')
+.replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+.replace(/[\s\-‐ー]/g, '');
+if (!/^\d+$/.test(digits)) return null;
+if (digits.length!== 8 && digits.length!== 12 && digits.length!== 13 && digits.length!== 18 && digits.length!== 20 && digits.length!== 24) return null;
+return digits;
+}
+
+export function isValidJanCheckDigit(jan) {
+if (!/^\d{8}$|^\d{12}$|^\d{13}$/.test(jan?? '')) return false;
+const digits = [...jan].map(Number);
+const check = digits.pop();
+// EAN-13: weights 1,3,1,3... from the left. EAN-8: weights 3,1,3,1...
+const startWeight = jan.length === 13? 1: 3;
+const sum = digits.reduce((total, digit, index) => {
+const weight = index % 2 === 0? startWeight: startWeight === 1? 3: 1;
+return total + digit * weight;
+}, 0);
+return (10 - (sum % 10)) % 10 === check;
+}
+
+export function expectedCheckDigit(jan) {
+if (!/^\d{8}$|^\d{12}$|^\d{13}$/.test(jan ?? '')) return null;
+const digits = [...jan].map(Number);
+const startWeight = jan.length === 13 ? 1 : 3;
+const sum = digits.slice(0, -1).reduce((total, digit, index) => {
+const weight = index % 2 === 0 ? startWeight : startWeight === 1 ? 3 : 1;
+return total + digit * weight;
+}, 0);
+return (10 - (sum % 10)) % 10;
+}
+
+// JAN maker (GS1 company) code: JAN-13 uses the leading 7 digits for the
+// classic allocations; JAN-8 uses 4.
+export function makerCodeOf(jan) {
+const digits = String(jan?? '');
+if (digits.length === 13) return digits.slice(0, 7);
+if (digits.length === 8) return digits.slice(0, 4);
+return '';
+}
+
+// Best-effort owner of a maker code from Brave search results for the
+// prefix: a non-shopping page whose title leads with the company name
+// (e.g. "日本製紙クレシア | unico"). Returns '' when nothing plausible.
+export function parseMakerOwnerResults(json) {
+const results = Array.isArray(json?.web?.results)? json.web.results: [];
+for (const result of results) {
+const url = String(result.url?? '');
+if (/shopping|rakuten|amazon|yodobashi|biccamera/i.test(url)) continue;
+const segment = String(result.title?? '').split(/[|｜]/)[0].trim();
+if (segment.length < 2 || segment.length > 20) continue;
+if (/[\[\]（）()]|商品|通販|一覧|から探す|メーカー名|メーカーコード|登録|台帳|方法|解説|調べる|検索サイト|とは|リスト|コード表|価格表/.test(segment)) continue;
+if (!/^[ァ-ヶー・A-Za-zＡ-Ｚａ-ｚ一-龥＆&株式会社]+$/.test(segment)) continue;
+return segment;
+}
+return '';
+}
+
+const BRAVE_COOLDOWN_MS = 30 * 60 * 1000;
+let braveCooldownUntil = 0;
+export function braveCooldownRemainingMs(now = Date.now()) {
+return Math.max(0, braveCooldownUntil - now);
+}
+function noteBraveError(error) {
+if (/HTTP (402|403|429)/.test(String(error?.message ?? error))) {
+braveCooldownUntil = Date.now() + BRAVE_COOLDOWN_MS;
+}
+}
+async function fetchBraveSearch(url, token, fetchJsonFn) {
+if (braveCooldownRemainingMs() > 0) throw new Error('brave cooling down after a quota/rate failure');
+try {
+return fetchJsonFn
+? await fetchJsonFn(url.toString())
+: await fetch(url, {
+headers: { Accept: 'application/json', 'X-Subscription-Token': token },
+signal: AbortSignal.timeout(8000)
+}).then(async (response) => {
+if (!response.ok) throw new Error('HTTP ' + response.status + ' for api.search.brave.com');
+return response.json();
+});
+} catch (error) {
+noteBraveError(error);
+throw error;
+}
+}
+
+export async function fetchMakerOwner(makerCode, token, fetchJsonFn = null) {
+if (!makerCode ||!token) return '';
+const url = new URL('https://api.search.brave.com/res/v1/web/search');
+url.searchParams.set('q', 'メーカーコード ' + makerCode);
+url.searchParams.set('country', 'JP');
+url.searchParams.set('search_lang', 'ja');
+url.searchParams.set('count', '8');
+const json = await fetchBraveSearch(url, token, fetchJsonFn);
+return parseMakerOwnerResults(json);
+}
+
+// GS1 prefix (first three digits) to the issuing country/region.
+// Ranges are [from, to, name]; null when the prefix is not a country
+// allocation (in-store, books, magazines, coupons, ...).
+const GS1_COUNTRIES = [
+[0, 139, 'アメリカ・カナダ'], [300, 379, 'フランス'], [380, 380, 'ブルガリア'],
+[383, 383, 'スロベニア'], [385, 385, 'クロアチア'], [387, 387, 'ボスニア・ヘルツェゴビナ'],
+[389, 389, 'モンテネグロ'], [400, 440, 'ドイツ'], [450, 459, '日本'],
+[460, 469, 'ロシア'], [470, 470, 'キルギス'], [471, 471, '台湾'],
+[474, 474, 'エストニア'], [475, 475, 'ラトビア'], [476, 476, 'アゼルバイジャン'],
+[477, 477, 'リトアニア'], [478, 478, 'ウズベキスタン'], [479, 479, 'スリランカ'],
+[480, 480, 'フィリピン'], [481, 481, 'ベラルーシ'], [482, 482, 'ウクライナ'],
+[483, 483, 'トルクメニスタン'], [484, 484, 'モルドバ'], [485, 485, 'アルメニア'],
+[486, 486, 'ジョージア'], [487, 487, 'カザフスタン'], [488, 488, 'タジキスタン'],
+[489, 489, '香港'], [490, 499, '日本'], [500, 509, 'イギリス'],
+[520, 521, 'ギリシャ'], [528, 528, 'レバノン'], [529, 529, 'キプロス'],
+[530, 530, 'アルバニア'], [531, 531, '北マケドニア'], [535, 535, 'マルタ'],
+[539, 539, 'アイルランド'], [540, 549, 'ベルギー・ルクセンブルク'], [560, 560, 'ポルトガル'],
+[569, 569, 'アイスランド'], [570, 579, 'デンマーク'], [590, 590, 'ポーランド'],
+[594, 594, 'ルーマニア'], [599, 599, 'ハンガリー'], [600, 601, '南アフリカ'],
+[603, 603, 'ガーナ'], [604, 604, 'セネガル'], [608, 608, 'バーレーン'],
+[609, 609, 'モーリシャス'], [611, 611, 'モロッコ'], [613, 613, 'アルジェリア'],
+[615, 615, 'ナイジェリア'], [616, 616, 'ケニア'], [617, 617, 'カメルーン'],
+[618, 618, 'コートジボワール'], [619, 619, 'チュニジア'], [621, 621, 'シリア'],
+[622, 622, 'エジプト'], [623, 623, 'ブルネイ'], [624, 624, 'リビア'],
+[625, 625, 'ヨルダン'], [626, 626, 'イラン'], [627, 627, 'クウェート'],
+[628, 628, 'サウジアラビア'], [629, 629, 'アラブ首長国連邦'], [640, 649, 'フィンランド'],
+[690, 699, '中国'], [700, 709, 'ノルウェー'], [729, 729, 'イスラエル'],
+[730, 739, 'スウェーデン'], [740, 740, 'グアテマラ'], [741, 741, 'エルサルバドル'],
+[742, 742, 'ホンジュラス'], [743, 743, 'ニカラグア'], [744, 744, 'コスタリカ'],
+[745, 745, 'パナマ'], [746, 746, 'ドミニカ共和国'], [750, 750, 'メキシコ'],
+[754, 755, 'カナダ'], [759, 759, 'ベネズエラ'], [760, 769, 'スイス'],
+[770, 771, 'コロンビア'], [773, 773, 'ウルグアイ'], [775, 775, 'ペルー'],
+[777, 777, 'ボリビア'], [778, 779, 'アルゼンチン'], [780, 780, 'チリ'],
+[784, 784, 'パラグアイ'], [786, 786, 'エクアドル'], [789, 790, 'ブラジル'],
+[800, 839, 'イタリア'], [840, 849, 'スペイン'], [850, 850, 'キューバ'],
+[858, 858, 'スロバキア'], [859, 859, 'チェコ'], [860, 860, 'セルビア'],
+[865, 865, 'モンゴル'], [867, 867, '北朝鮮'], [868, 869, 'トルコ'],
+[870, 879, 'オランダ'], [880, 880, '韓国'], [884, 884, 'カンボジア'],
+[885, 885, 'タイ'], [888, 888, 'シンガポール'], [890, 890, 'インド'],
+[893, 893, 'ベトナム'], [896, 896, 'パキスタン'], [899, 899, 'インドネシア'],
+[900, 919, 'オーストリア'], [930, 939, 'オーストラリア'], [940, 949, 'ニュージーランド'],
+[955, 955, 'マレーシア'], [958, 958, 'マカオ']
+];
+
+export function gs1Country(code) {
+const text = String(code ?? '');
+if (!/^\d{3}/.test(text)) return null;
+const prefix = Number(text.slice(0, 3));
+for (const [from, to, name] of GS1_COUNTRIES) {
+if (prefix >= from && prefix <= to) return name;
+}
+return null;
+}
+
+export function classifyJanCode(jan) {
+const code = String(jan ?? '');
+if (code.length === 18) {
+const head = code.slice(0, 13);
+if (head.startsWith('491') && code[13] === '0') return { kind: '雑誌コード（価格アドオン付き）', detail: '定期刊行物（雑誌）のコードに、本体価格のアドオンコードが続いた形式です。' };
+return { kind: '18桁コード', detail: '' };
+}
+if (code.length === 24) {
+const tail = classifyJanCode(code.slice(11));
+if (tail.kind.includes('インストア')) return { kind: '値引きコード（24桁）', detail: 'イオン北海道の値引きラベルで、値引き日（4桁）・値引き処理種別コード（7桁）・元のインストアコード13桁を組み合わせた形式です。' };
+return { kind: '24桁コード', detail: '' };
+}
+if (code.length === 20) {
+const head = classifyJanCode(code.slice(0, 13));
+if (head.kind.includes('インストア')) return { kind: '値引きコード（上貼りシール）', detail: '多分、元のインストアコードに割引率を組み合わせた値引きラベルのコードです。埋め込み価格と割引率を読み解きます。' };
+if (head.kind.startsWith('通常のJAN')) return { kind: '値引きコード（上貼りシール）', detail: '元のJANに割引率を組み合わせた値引きラベルのコードです。元のJANで商品を照会します。' };
+return { kind: '20桁コード', detail: '' };
+}
+if (code.length === 13) {
+const p3 = code.slice(0, 3);
+const n2 = Number(code.slice(0, 2));
+if (p3 === '278') return { kind: 'ISDN（国際標準同人誌番号）', detail: '同人作品向けの番号です。同人誌DB（isdn.jp）の登録情報で照会します。' };
+if (p3 === '491') return { kind: '雑誌コード', detail: '定期刊行物（雑誌）のコードです。号ごとの商品名は通常の商品データベースでは引けません。' };
+if (p3 === '192') return { kind: '書籍コード（2段目）', detail: '書籍JANの2段目のコードです。C分類コードと本体価格が数字の中に入っています（1段目はISBNです）。' };
+if (p3 === '978' || p3 === '979') return { kind: 'ISBN（書籍）', detail: '書籍のコードです。' };
+if (p3 === '977') return { kind: 'ISSN（定期刊行物）', detail: '雑誌・新聞などの定期刊行物のコードです。' };
+if (n2 >= 20 && n2 <= 29) {
+if (n2 >= 21 && n2 <= 27) {
+return { kind: 'インストアコード（NON-PLU）', detail: '多分、生鮮・計量商品にお店側が付けたコードです。価格や量目が数字の中に埋め込まれている形式で、メーカー商品ではないため商品名は引けません。' };
+}
+return { kind: 'インストアコード', detail: '多分、お店が独自に付けたコード（単品管理・クーポン等）です。メーカー商品ではないため商品名は引けません。' };
+}
+if (n2 === 2 || n2 === 4) return { kind: 'インストアコード', detail: '多分、お店が独自に付けたコードです。メーカー商品ではないため商品名は引けません。' };
+if (n2 === 45 || n2 === 49) return { kind: '通常のJAN（13桁）', detail: '日本の事業者が登録した商品コードです。' };
+const country = gs1Country(code);
+return { kind: country ? 'EAN（' + country + '）' : 'EAN（海外等）', detail: country ? country + 'のGS1事業者が登録した商品コードです。' : '日本のJAN（45/49始まり）以外の国・地域で登録された商品コードの可能性があります。' };
+}
+if (code.length === 12) {
+// A 12-digit code starting with the Japanese 45/49 allocation is far
+// more likely a JAN-13 that lost a digit (or a typo) than a UPC
+// in-store code: prefixing 0 would turn 49... into the 04 in-store
+// range and invent an embedded price.
+if (code.startsWith('45') || code.startsWith('49')) return { kind: '12桁コード（JAN-13の桁落ち？）', detail: '45/49始まりの12桁です。日本のJAN-13から1桁落ちているか、打ち間違いの可能性があります。元の13桁を確認してください。' };
+const inner = classifyJanCode('0' + code);
+if (inner.kind.includes('インストア')) return { kind: 'インストアコード（UPC）', detail: '多分、UPC形式（12桁）のインストアコードです。価格が数字の中に埋め込まれている形式で、メーカー商品ではないため商品名は引けません。' };
+return { kind: 'UPC-A（海外商品）', detail: '北米の商品コード（UPC-A）の可能性があります。' };
+}
+if (code.length === 8) {
+const n2 = Number(code.slice(0, 2));
+if (n2 === 45 || n2 === 49) return { kind: '通常のJAN（8桁）', detail: '主に小型商品に付ける短い商品コードです。' };
+return { kind: '8桁コード', detail: '店舗独自のインストアコード等の可能性があります。' };
+}
+return { kind: '不明', detail: '' };
+}
+
+export function parseJanCode(text) {
+const jan = normalizeJanInput(text);
+if (!jan) return null;
+if (jan.length === 24) return { jan, checkDigitOk: isValidJanCheckDigit(jan.slice(11)) };
+if (jan.length === 20 || jan.length === 18) return { jan, checkDigitOk: isValidJanCheckDigit(jan.slice(0, 13)) };
+return { jan, checkDigitOk: isValidJanCheckDigit(jan)};
+}
+
+export function parseJanCodes(text) {
+const lines = String(text ?? '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+if (lines.length === 0) return [];
+const parsed = lines.map((line) => parseJanCode(line));
+return parsed.every(Boolean) ? parsed : [];
+}
+
+// In-store (NON-PLU) codes embed a price in digits 9-12. The 20-digit
+// discount-label form appends a separator digit, a 5-digit block whose
+// value is the discount rate (00040 = 40 percent off), and a final digit.
+// Magazine JAN layout (both systems share 491 + magazine code in the
+// same place; the old system fixes digit 4 to 0 and puts a one-digit
+// year last, the 2026 system splits the two-digit year around the
+// magazine code and issue number). An 18-digit input appends the
+// add-on code: 0 + four-digit base price.
+export function decodeMagazineCode(jan) {
+const code = String(jan ?? '');
+if (code.length !== 13 && code.length !== 18) return null;
+const head = code.slice(0, 13);
+if (!head.startsWith('491')) return null;
+const magazineCode = head.slice(4, 9);
+const issue = head.slice(9, 11);
+let format;
+let year;
+if (head[3] === '0') {
+format = '旧体系';
+year = 2020 + Number(head[11]);
+} else {
+format = '新体系';
+year = 2000 + Number(head[3] + head[11]);
+}
+let price = null;
+if (code.length === 18 && code[13] === '0') {
+price = Number(code.slice(14, 18)) || null;
+}
+return { magazineCode, issue, year, format, price };
+}
+
+export function decodeBookCode(jan) {
+const code = String(jan ?? '');
+if (code.length !== 13 || !code.startsWith('192')) return null;
+const price = Number(code.slice(7, 12));
+if (!price) return null;
+return { classification: 'C' + code.slice(3, 7), price };
+}
+
+export function decodeInstoreCode(jan) {
+const code = String(jan ?? '');
+// A failed check digit means some digit is wrong, so any embedded
+// price read from the digits would be a guess presented as fact.
+const checkTarget = code.length === 20 ? code.slice(0, 13) : code.length === 24 ? code.slice(11) : code;
+if ((code.length === 12 || code.length === 13 || code.length === 20 || code.length === 24) && !isValidJanCheckDigit(checkTarget)) return null;
+if (code.length === 24) {
+// Layout confirmed from an Aeon Hokkaido label photo, printed as
+// "1206 3896715 2710018801688": discount date (MMDD) + discount
+// processing type code (7 digits) + the original 13-digit in-store
+// code (2710 = bread department, then product code, price, check
+// digit). Known type codes: 3896715 = 20% off the base price.
+const baseJan = code.slice(11);
+if (!classifyJanCode(baseJan).kind.includes('インストア')) return null;
+const basePrice = Number(baseJan.slice(8, 12));
+if (!basePrice) return null;
+const discountTypeCode = code.slice(4, 11);
+const discountRate = discountTypeCode === '3896715' ? 20 : null;
+return {
+isDiscountLabel: true,
+baseJan,
+basePrice,
+discountRate,
+finalPrice: discountRate ? Math.floor(basePrice * (100 - discountRate) / 100) : null,
+discountDate: code.slice(0, 2) + '/' + code.slice(2, 4),
+discountTypeCode
+};
+}
+if (code.length === 20) {
+const head = code.slice(0, 13);
+const headKind = classifyJanCode(head).kind;
+const rate = Number(code.slice(14, 19));
+if (!rate || rate >= 100) return null;
+if (headKind.includes('インストア')) {
+const basePrice = Number(head.slice(8, 12));
+if (!basePrice) return null;
+return { isDiscountLabel: true, baseJan: head, basePrice, discountRate: rate, finalPrice: Math.round(basePrice * (100 - rate) / 100) };
+}
+if (headKind.startsWith('通常のJAN')) {
+return { isDiscountLabel: true, baseJan: head, basePrice: null, discountRate: rate, finalPrice: null };
+}
+return null;
+}
+if (code.length === 12) {
+// 45/49-leading 12-digit codes classify as JAN-13 digit-drop
+// candidates, so never read an embedded price out of them.
+if (!classifyJanCode(code).kind.includes('インストア')) return null;
+return decodeInstoreCode('0' + code);
+}
+if (code.length !== 13) return null;
+if (!classifyJanCode(code).kind.includes('インストア')) return null;
+const price = Number(code.slice(8, 12));
+if (!price) return null;
+return { price };
+}
+
+export function toFullWidth(text) {
+return String(text?? '')
+.replace(/[!-~]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 0xfee0))
+.replace(/ /g, '　');
+}
+
+export function fullWidthLength(text) {
+return [...String(text?? '')].length;
+}
+
+export function stripInventoryStatus(name) {
+return String(name ?? '')
+.replace(/(?:目安在庫|在庫状況)\s*[=＝:：]\s*\S+/g, ' ')
+.replace(/在庫\s*[=＝:：]\s*[○◯△▲×✕xX\-－]+/g, ' ')
+.replace(/\s+/g, ' ')
+.trim();
+}
+
+export function shortenProductName(name, brand = '') {
+let cleaned = stripInventoryStatus(name);
+const brands = Array.isArray(brand)? brand: [brand];
+for (const entry of brands) {
+if (!entry) continue;
+for (const variant of [String(entry), String(entry).normalize('NFKC'), toFullWidth(String(entry).normalize('NFKC'))]) {
+if (variant) cleaned = cleaned.split(variant).join(' ');
+}
+}
+cleaned = cleaned
+.replace(/【[^】]*】/g, ' ')
+.replace(/\[[^\]]*\]/g, ' ')
+.replace(/（[^）]*×[^）]*）/g, ' ')
+.replace(/\([^)]*×[^)]*\)/g, ' ')
+.replace(/(公式ショップ|公式|オフィシャル)\s*$/g, ' ');
+for (const phrase of PROMO_PHRASES) {
+cleaned = cleaned.split(phrase).join(' ');
+}
+cleaned = cleaned.replace(/\s*[\d０-９]+(?:[.．][\d０-９]+)?\s*(?:ml|ｍｌ|L|Ｌ|g|ｇ|kg|ｋｇ)?\s*[×xXｘ]\s*[\d０-９]+\s*(?:本|個|袋|缶|箱|枚|パック)?(?:入り?|セット)?\s*$/i, (match) => {
+const capacity = match.match(/[\d０-９]+(?:[.．][\d０-９]+)?\s*(?:ml|ｍｌ|L|Ｌ|g|ｇ|kg|ｋｇ)/i);
+return capacity? ' ' + capacity[0]: ' ';
+});
+cleaned = cleaned.replace(/\s+/g, ' ').trim();
+return cleaned.replace(/ /g, '');
+}
+
+export function extractPackInfo(name) {
+const normalized = String(name?? '').normalize('NFKC');
+let best = { count: 1, unit: '本' };
+for (const match of normalized.matchAll(/(\d+)\s*(本|缶|袋|箱|パック|食)\s*(?:パック|入り?)?\s*[×xX]\s*(\d+)(?!\s*(?:ml|mL|g|kg|L))/g)) {
+const count = Number(match[1]) * Number(match[3]);
+if (Number.isFinite(count) && count > best.count) best = { count, unit: match[2] };
+}
+const patterns = [
+/[×xX]\s*(\d+)\s*(本|缶|袋|箱|パック|食|個)/g,
+/(\d+)\s*(本|缶|袋|箱|パック|食)/g,
+/(\d+)\s*個\s*(?:セット|入り?)/g
+];
+for (const pattern of patterns) {
+for (const match of normalized.matchAll(pattern)) {
+const count = Number(match[1]);
+const unit = match[2] || '個';
+if (Number.isFinite(count) && count > best.count) best = { count, unit };
+}
+}
+return best;
+}
+
+export function extractPackCount(name) {
+return extractPackInfo(name).count;
+}
+
+export function isCaseSaleName(name) {
+return CASE_SALE_PATTERN.test(String(name?? '')) || extractPackCount(name) >= 6;
+}
+
+function medianOf(values) {
+const sorted = [...values].sort((a, b) => a - b);
+const mid = Math.floor(sorted.length / 2);
+return sorted.length % 2 === 1? sorted[mid]: Math.round((sorted[mid - 1] + sorted[mid]) / 2);
+}
+
+export function summarizePrices(hits) {
+const all = hits.filter((hit) => Number.isFinite(hit.price) && hit.price > 0);
+if (all.length === 0) return null;
+const singles = all.filter((hit) =>!isCaseSaleName(hit.name));
+if (singles.length >= 1) {
+const prices = singles.map((hit) => hit.price);
+return {
+median: medianOf(prices),
+min: Math.min(...prices),
+max: Math.max(...prices),
+count: singles.length,
+singleOnly: true,
+packCount: 1,
+packUnit: '本',
+unitPrice: null
+};
+}
+const groups = new Map();
+for (const hit of all) {
+const packInfo = extractPackInfo(hit.name);
+const group = groups.get(packInfo.count) || { packInfo, hits: [] };
+group.hits.push(hit);
+groups.set(packInfo.count, group);
+}
+const dominant = [...groups.values()].sort((a, b) => a.packInfo.count - b.packInfo.count)[0];
+const prices = dominant.hits.map((hit) => hit.price);
+const packCount = dominant.packInfo.count;
+const packUnit = dominant.packInfo.unit || '本';
+const median = medianOf(prices);
+return {
+median,
+min: Math.min(...prices),
+max: Math.max(...prices),
+count: dominant.hits.length,
+singleOnly: false,
+packCount,
+packUnit,
+unitPrice: packCount >= 24? Math.round(median / packCount): null
+};
+}
+
+export function parseYahooHits(json, jan, strictJanMatch = false) {
+const hits = Array.isArray(json?.hits)? json.hits: [];
+return hits
+.filter((hit) => (strictJanMatch ? String(hit.janCode ?? '') === jan : !hit.janCode || String(hit.janCode) === jan))
+.map((hit) => {
+const parents = (Array.isArray(hit.parentBrands)? hit.parentBrands: [])
+.map((entry) => String(entry?.name?? ''))
+.filter((name) => name && name!== 'ブランド');
+const maker = parents.length > 0? parents[parents.length - 1]: String(hit.brand?.name?? '');
+return {
+name: String(hit.name?? ''),
+price: Number(hit.price),
+brand: maker,
+productBrand: String(hit.brand?.name ?? ''),
+imageUrl: String(hit.image?.medium ?? hit.image?.small ?? ''),
+url: String(hit.url ?? '')
+};
+})
+.filter((hit) => hit.name);
+}
+
+export function parseRakutenHits(json, jan) {
+const items = Array.isArray(json?.Items)? json.Items: [];
+return items
+.map((entry) => entry.Item?? entry)
+.filter((item) => String(item.itemCaption?? '').includes(jan) || String(item.itemName?? '').includes(jan))
+.map((item) => ({
+name: String(item.itemName?? ''),
+price: Number(item.itemPrice),
+brand: '',
+productBrand: '',
+imageUrl: String(item.mediumImageUrls?.[0]?.imageUrl ?? item.smallImageUrls?.[0]?.imageUrl ?? '').replace('_ex=128x128', '_ex=300x300'),
+url: String(item.itemUrl ?? '')
+}))
+.filter((hit) => hit.name);
+}
+
+export function createThrottle(minIntervalMs) {
+let queue = Promise.resolve();
+let lastStartedAt = 0;
+return function waitSlot() {
+const run = queue.then(async () => {
+const wait = Math.max(0, lastStartedAt + minIntervalMs - Date.now());
+if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+lastStartedAt = Date.now();
+});
+queue = run.catch(() => {});
+return run;
+};
+}
+
+// Yahoo! and Rakuten both cap usage at 1 query/second per application ID.
+const waitYahooSlot = createThrottle(1000);
+const waitRakutenSlot = createThrottle(1000);
+const waitAeonSlot = createThrottle(1000);
+
+async function fetchJson(url, timeoutMs = 8000) {
+const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs)});
+if (!response.ok) throw new Error(`HTTP ${response.status} for ${new URL(url).hostname}`);
+return response.json();
+}
+
+export async function fetchYahooJan(jan, appId, fetchJsonFn = fetchJson) {
+await waitYahooSlot();
+const url = new URL('https://shopping.yahooapis.jp/ShoppingWebService/V3/itemSearch');
+url.searchParams.set('appid', appId);
+url.searchParams.set('jan_code', jan);
+url.searchParams.set('results', '30');
+const json = await fetchJsonFn(url.toString());
+return parseYahooHits(json, jan, jan.startsWith('491'));
+}
+
+export function parseBraveResults(json, jan) {
+const results = Array.isArray(json?.web?.results) ? json.web.results : [];
+const blockedHost = (url) => {
+try {
+const host = new URL(url).hostname;
+return host.endsWith('.go.jp') || host === 'go.jp' || host === 'monolog.r-n-i.jp' ||
+host === 'barcode.xyz' || host.endsWith('.barcode.xyz') || /file-download/.test(url);
+} catch {
+return true;
+}
+};
+const storePrefixes = [
+'おうちでイオン イオンネットスーパー', 'イオンネットスーパー', 'おうちでイオン',
+'楽天市場', 'Yahoo!ショッピング', 'Amazon.co.jp', 'ヨドバシ.com', 'ビックカメラ.com',
+'セブンネットショッピング', 'LOHACO', 'アスクル', 'イトーヨーカドーネットスーパー', 'コストコ'
+];
+const candidates = [];
+for (const [index, result] of results.entries()) {
+const url = String(result.url ?? '');
+if (!url || blockedHost(url)) continue;
+const rawTitle = String(result.title ?? '').replace(/<[^>]+>/g, '');
+const description = String(result.description ?? '').replace(/<[^>]+>/g, '');
+const text = rawTitle + ' ' + description;
+const exactInText = text.includes(jan);
+const exactInUrl = url.includes(jan);
+if (!exactInText && !exactInUrl) continue;
+const priceMatch = text.match(/([0-9][0-9,]*)\s*円/) || text.match(/[¥￥]\s*([0-9][0-9,]*)/);
+let price = priceMatch ? Number(priceMatch[1].replace(/,/g, '')) : null;
+if (!Number.isFinite(price) || price < 10 || price > 1000000) price = null;
+const titleParts = rawTitle.split(/\s*[|｜]\s*/).filter(Boolean);
+let name = (titleParts[0] ?? '')
+.replace(/^Amazon\.co\.jp\s*[:：]\s*/i, '')
+.replace(/\s*[-–—]\s*(楽天市場|Yahoo!ショッピング|Amazon|ヨドバシ\.com|ビックカメラ\.com).*$/i, '')
+.replace(/\s*[:：]\s*(食品・飲料・お酒|Food, Beverages & Alcohol)\s*$/i, '')
+.replace(/\s*[:：]\s*[^:：]*(ショップ|通販|Yahoo!ショッピング).*$/i, '')
+.replace(/【\s*】/g, ' ')
+.replace(/^【[^】]*】\s*/g, '')
+.replace(/\s+/g, ' ')
+.trim();
+for (const prefix of storePrefixes) {
+if (name.startsWith(prefix)) name = name.slice(prefix.length).trim();
+}
+if (!name || name.length < 3) continue;
+let brand = '';
+for (const part of titleParts.slice(1)) {
+const company = part.replace(/^(商品情報|製品情報)\s*[-–—]\s*/, '').trim();
+if (/(株式会社|有限会社|合同会社)$/.test(company)) {
+brand = company;
+break;
+}
+}
+let score = (exactInText ? 30 : 0) + (exactInUrl ? 20 : 0) + (price ? 10 : 0) - index;
+if (/商品情報|製品情報/.test(rawTitle)) score += 15;
+if (/[ぁ-んァ-ヶ一-龥]/.test(name)) score += 15;
+if (url.includes('/-/en/') || /Food, Beverages & Alcohol/.test(rawTitle)) score -= 25;
+if (brand) score += 10;
+if (/(新発売|お知らせ|プレスリリース|口コミ|レビュー|評判|ブログ|特売)/.test(rawTitle)) score -= 25;
+if (/(ケース|まとめ買い|業務用)/.test(name) || /[×xX]\s*\d+/.test(name)) score -= 8;
+if (/^(イオン北海道|ネットで楽宅便)/.test(name)) score -= 30;
+candidates.push({
+score,
+hit: {
+name,
+price,
+brand,
+productBrand: '',
+imageUrl: String(result.thumbnail?.src ?? ''),
+url
+}
+});
+}
+candidates.sort((a, b) => b.score - a.score);
+return candidates.length ? [candidates[0].hit] : [];
+}
+
+export async function fetchBraveJan(jan, token, fetchJsonFn = null) {
+const url = new URL('https://api.search.brave.com/res/v1/web/search');
+url.searchParams.set('q', jan);
+url.searchParams.set('country', 'JP');
+url.searchParams.set('search_lang', 'ja');
+url.searchParams.set('count', '10');
+const json = await fetchBraveSearch(url, token, fetchJsonFn);
+return parseBraveResults(json, jan);
+}
+
+export async function fetchRakutenJan(jan, appId, fetchJsonFn = fetchJson) {
+await waitRakutenSlot();
+const url = new URL('https://app.rakuten.co.jp/services/api/IchibaItem/Search/20220601');
+url.searchParams.set('applicationId', appId);
+url.searchParams.set('keyword', jan);
+url.searchParams.set('hits', '30');
+const json = await fetchJsonFn(url.toString());
+return parseRakutenHits(json, jan);
+}
+
+// Aeon Hokkaido net supermarket (ネットで楽宅便): the item detail page is
+// addressed directly by JAN (no=<jan>) for a fixed store (tcd=6336), and
+// carries the product name, tax-included price and photo.
+export function parseAeonHokkaidoHtml(html, jan, url) {
+const text = String(html ?? '');
+if (!text.includes('no=' + jan) && !text.includes('/' + jan + '.jpg')) return [];
+const name = text.match(/id="ContentPlaceHolder1_LblItem"[^>]*>([^<]+)/)?.[1]
+?.replace(/&amp;/g, '&').replace(/[\s　]+/g, ' ').trim();
+if (!name) return [];
+const priceWhole = text.match(/id="ContentPlaceHolder1_LblBaika"[^>]*>([0-9,]+)/)?.[1];
+const priceDecimal = text.match(/id="ContentPlaceHolder1_LblBaikaDec"[^>]*>(\.[0-9]+)/)?.[1] ?? '';
+const price = priceWhole ? Math.round(Number(priceWhole.replace(/,/g, '') + priceDecimal)) : null;
+const imageUrl = text.match(/<img[^>]+id="js_detailPhoto"[^>]+src="([^"]+)"/i)?.[1] ?? '';
+return [{
+name,
+price: Number.isFinite(price) && price > 0 ? price : null,
+brand: '',
+productBrand: '',
+imageUrl: /NoImage/i.test(imageUrl) ? '' : imageUrl,
+url
+}];
+}
+
+export async function fetchAeonHokkaidoJan(jan, fetchTextFn = null) {
+if (jan.length !== 8 && jan.length !== 13) return [];
+await waitAeonSlot();
+const url = 'https://ec.aeon-hokkaido.jp/rakutaku/item/detail.aspx?tcd=6336&no=' + jan;
+const html = fetchTextFn ? await fetchTextFn(url) : await fetchText(url);
+return parseAeonHokkaidoHtml(html, jan, url);
+}
+
+// Fallback maker guess: many Japanese product names start with the maker
+// name (e.g. "明治 果汁グミ...", "キユーピー マヨネーズ..."). Used only when
+// the source provides no brand (Brave search results, some Rakuten items).
+export function guessMakerFromName(name) {
+const parts = String(name ?? '').split(/[\s　]/).filter(Boolean);
+if (parts.length < 2) return '';
+const first = parts[0];
+if (first.length < 2 || first.length > 12) return '';
+if (/[0-9０-９]/.test(first)) return '';
+if (/(円|本|個|枚|袋|箱|ケース|パック|セット|限定|新発売|送料|税込|税別)/.test(first)) return '';
+if (!/^[ァ-ヶー・A-Za-zＡ-Ｚａ-ｚ一-龥＆&]+$/.test(first)) return '';
+return first;
+}
+
+export function buildResult(jan, hits, source) {
+if (!hits || hits.length === 0) return null;
+const price = summarizePrices(hits);
+const brand = hits.find((hit) => hit.brand)?.brand?? '';
+const productBrand = hits.find((hit) => hit.productBrand)?.productBrand?? '';
+const representative = [...hits].sort((a, b) => {
+const aCase = isCaseSaleName(a.name)? 1: 0;
+const bCase = isCaseSaleName(b.name)? 1: 0;
+if (aCase!== bCase) return aCase - bCase;
+return a.name.length - b.name.length;
+})[0];
+return {
+jan,
+name: stripInventoryStatus(representative.name),
+shortName: shortenProductName(representative.name, [brand]) || stripInventoryStatus(representative.name),
+maker: brand || guessMakerFromName(representative.name) || '不明',
+price,
+source,
+imageUrl: representative.imageUrl || hits.find((hit) => hit.imageUrl)?.imageUrl || '',
+url: representative.url || '',
+foundAt: new Date().toISOString()
+};
+}
+
+export async function loadJanCache(cachePath) {
+if (!cachePath) return {};
+try {
+return JSON.parse(await readFile(cachePath, 'utf8'));
+} catch {
+return {};
+}
+}
+
+export async function saveJanCache(cachePath, cache) {
+if (!cachePath) return;
+await mkdir(dirname(cachePath), { recursive: true});
+await writeFile(cachePath, `${JSON.stringify(cache, null, 2)}\n`, 'utf8');
+}
+
+// Open Food Facts family (food / products / beauty): free public API, no key.
+// Returns at most one hit; prices are not available from this source.
+export async function fetchOpenFactsJan(jan, fetchJsonFn = null) {
+const hosts = ['world.openfoodfacts.org', 'world.openproductsfacts.org', 'world.openbeautyfacts.org'];
+for (const host of hosts) {
+const url = 'https://' + host + '/api/v2/product/' + jan + '.json';
+const json = fetchJsonFn
+? await fetchJsonFn(url).catch(() => null)
+: await fetch(url, {
+headers: { Accept: 'application/json', 'User-Agent': 'discord-printer-bot-jan/1.0 (personal use)' },
+signal: AbortSignal.timeout(8000)
+}).then(async (response) => (response.ok ? response.json() : null)).catch(() => null);
+const product = json?.status === 1 ? json.product : null;
+if (!product) continue;
+const name = String(product.product_name_ja || product.product_name || '').trim();
+if (!name) continue;
+const brand = String(product.brand_owner || product.brands || '').split(',')[0].trim();
+return [{
+name,
+price: NaN,
+brand,
+productBrand: String(product.brands || '').split(',')[0].trim(),
+imageUrl: String(product.image_front_url || product.image_url || ''),
+url: 'https://' + host + '/product/' + jan
+}];
+}
+return [];
+}
+
+// Overseas product codes: 13-digit EANs outside the Japanese 45/49
+// allocation (books/magazines/in-store codes classify differently and are
+// excluded) plus 12-digit UPC-A. Only these query UPCitemdb, so domestic
+// JAN lookups never spend the trial quota.
+export function isOverseasEan(jan) {
+const code = String(jan ?? '');
+if (code.length === 12) return classifyJanCode(code).kind.startsWith('UPC-A');
+if (code.length !== 13) return false;
+const prefix = Number(code.slice(0, 3));
+if ((prefix >= 980 && prefix <= 983) || prefix >= 990) return false;
+return classifyJanCode(code).kind.startsWith('EAN');
+}
+
+export function parseUpcItemDbHits(json, jan) {
+if (json?.code !== 'OK' || !Array.isArray(json.items)) return [];
+const ean13 = jan.length === 13 ? jan : '0' + jan;
+const upc12 = jan.length === 12 ? jan : (jan.startsWith('0') ? jan.slice(1) : '');
+const hits = [];
+for (const item of json.items) {
+const ean = String(item?.ean ?? '');
+const upc = String(item?.upc ?? '');
+// A present-but-different EAN means a different product, even if the
+// UPC field happens to match.
+if (ean && ean !== ean13) continue;
+if (!ean && upc !== upc12) continue;
+const name = String(item?.title ?? '').trim();
+if (!name) continue;
+const images = Array.isArray(item.images) ? item.images.map((value) => String(value ?? '')) : [];
+hits.push({
+name,
+// Offers carry stale foreign-currency prices, so no price is reported
+// rather than risk showing one as a yen retail price.
+price: NaN,
+brand: String(item.brand ?? '').trim(),
+productBrand: String(item.brand ?? '').trim(),
+imageUrl: images.find((value) => {
+try {
+const parsed = new URL(value);
+return parsed.protocol === 'https:' && parsed.hostname.includes('.');
+} catch {
+return false;
+}
+}) || '',
+url: ''
+});
+}
+return hits;
+}
+
+const UPCITEMDB_COOLDOWN_MS = 30 * 60 * 1000;
+let upcItemDbCooldownUntil = 0;
+export function upcItemDbCooldownRemainingMs(now = Date.now()) {
+return Math.max(0, upcItemDbCooldownUntil - now);
+}
+function noteUpcItemDbError(error) {
+if (/EXCEED_LIMIT|HTTP (403|429)/.test(String(error?.message ?? error))) {
+upcItemDbCooldownUntil = Date.now() + UPCITEMDB_COOLDOWN_MS;
+}
+}
+// The trial plan allows 6 lookups/minute, a sustained 1 per 10 seconds,
+// and a single concurrent connection, so requests run serially with
+// spacing instead of the 1/second throttle used for Yahoo/Rakuten.
+let upcItemDbQueue = Promise.resolve();
+let upcItemDbLastStartedAt = 0;
+
+export async function fetchUpcItemDbJan(jan, fetchJsonFn = null, minIntervalMs = 10000) {
+const run = upcItemDbQueue.then(async () => {
+if (upcItemDbCooldownRemainingMs() > 0) throw new Error('upcitemdb cooling down after a quota/rate failure');
+const wait = Math.max(0, upcItemDbLastStartedAt + minIntervalMs - Date.now());
+if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+// A request ahead in the queue may have tripped the cooldown meanwhile.
+if (upcItemDbCooldownRemainingMs() > 0) throw new Error('upcitemdb cooling down after a quota/rate failure');
+upcItemDbLastStartedAt = Date.now();
+const url = 'https://api.upcitemdb.com/prod/trial/lookup?upc=' + encodeURIComponent(jan);
+try {
+const json = fetchJsonFn
+? await fetchJsonFn(url)
+: await fetch(url, {
+headers: { Accept: 'application/json', 'User-Agent': 'discord-printer-bot-jan/1.0 (personal use)' },
+signal: AbortSignal.timeout(8000)
+}).then(async (response) => {
+if (!response.ok) throw new Error('HTTP ' + response.status + ' for api.upcitemdb.com');
+return response.json();
+});
+if (json?.code === 'EXCEED_LIMIT') throw new Error('EXCEED_LIMIT for api.upcitemdb.com');
+return parseUpcItemDbHits(json, jan);
+} catch (error) {
+noteUpcItemDbError(error);
+throw error;
+}
+});
+upcItemDbQueue = run.catch(() => {});
+return run;
+}
+
+async function fetchText(url) {
+const response = await fetch(url, {
+headers: { Accept: 'text/html, application/xhtml+xml, application/xml, */*', 'User-Agent': 'discord-printer-bot-jan/1.0 (personal use)' },
+signal: AbortSignal.timeout(10000)
+});
+if (!response.ok) throw new Error('HTTP ' + response.status + ' for ' + url);
+return response.text();
+}
+
+function xmlTag(xml, tag) {
+const match = String(xml ?? '').match(new RegExp('<' + tag + '>([^<]*)</' + tag + '>'));
+return match ? match[1].trim() : '';
+}
+
+export async function fetchIsdnJan(code, fetchTextFn = fetchText) {
+const xml = await fetchTextFn('https://isdn.jp/xml/' + code).catch(() => '');
+const name = xmlTag(xml, 'product-name');
+if (!name) return [];
+const price = Number.parseInt(xmlTag(xml, 'price'), 10);
+return [{
+name,
+price: Number.isFinite(price) ? price : NaN,
+brand: xmlTag(xml, 'publisher-name'),
+productBrand: '',
+imageUrl: xmlTag(xml, 'sample-image-uri'),
+url: 'https://isdn.jp/' + code
+}];
+}
+
+export async function fetchOpenBdJan(isbn, fetchJsonFn = fetchJson) {
+const json = await fetchJsonFn('https://api.openbd.jp/v1/get?isbn=' + isbn).catch(() => null);
+const item = Array.isArray(json) ? json[0] : null;
+const summary = item?.summary;
+if (!summary?.title) return [];
+const priceRaw = item?.onix?.ProductSupply?.SupplyDetail?.Price?.[0]?.PriceAmount;
+const price = Number.parseInt(String(priceRaw ?? ''), 10);
+return [{
+name: String(summary.title),
+price: Number.isFinite(price) ? price : NaN,
+brand: String(summary.publisher ?? ''),
+productBrand: String(summary.author ?? ''),
+imageUrl: String(summary.cover ?? ''),
+url: ''
+}];
+}
+
+// ISBN fallback: the National Diet Library (legal deposit coverage).
+export async function fetchNdlIsbnJan(isbn, fetchTextFn = fetchText) {
+const xml = await fetchTextFn('https://ndlsearch.ndl.go.jp/api/opensearch?isbn=' + isbn + '&cnt=1').catch(() => '');
+const titles = [...String(xml).matchAll(/<title>([^<]+)<\/title>/g)].map((m) => m[1]).filter((t) => !t.includes('国立国会図書館'));
+if (titles.length === 0) return [];
+const price = Number.parseInt(xmlTag(xml, 'dcndl:price').replace(/[^0-9]/g, ''), 10);
+return [{
+name: titles[0],
+price: Number.isFinite(price) ? price : NaN,
+brand: xmlTag(xml, 'dc:publisher'),
+productBrand: '',
+imageUrl: '',
+url: ''
+}];
+}
+
+// Gemini with Google Search grounding is the last resort, after every
+// product source above misses. Grounded results are shown with their
+// citations and search suggestions and are deliberately not written to
+// the JAN cache.
+const GEMINI_COOLDOWN_MS = 30 * 60 * 1000;
+let geminiCooldownUntil = 0;
+export function geminiCooldownRemainingMs(now = Date.now()) {
+  return Math.max(0, geminiCooldownUntil - now);
+}
+function noteGeminiError(error) {
+  if (/HTTP (401|403|404|429)/.test(String(error?.message ?? error))) {
+    geminiCooldownUntil = Date.now() + GEMINI_COOLDOWN_MS;
+  }
+}
+function codeVariants(jan) {
+  const variants = new Set([jan]);
+  if (jan.length === 13) variants.add('0' + jan);
+  if (jan.length === 12) {
+    variants.add('0' + jan);
+    variants.add('00' + jan);
+  }
+  if (jan.length === 8) {
+    variants.add('00000' + jan);
+    variants.add('000000' + jan);
+  }
+  return [...variants];
+}
+function cleanGeminiField(value) {
+  return String(value ?? '')
+    .replace(/^[\s\-*・]+/, '')
+    .replace(/^\*\*(.*)\*\*$/, '$1')
+    .trim();
+}
+function isUnknownGeminiField(value) {
+  return !value || /^(不明|unknown|not found|見つかりませんでした?|なし|n\/a)$/i.test(value);
+}
+function extractGeminiResponse(json) {
+  const textParts = [];
+  const annotations = [];
+  const citations = [];
+  const suggestions = [];
+  let offset = 0;
+  const addText = (text, blockAnnotations = []) => {
+    const value = String(text ?? '');
+    if (!value) return;
+    for (const annotation of blockAnnotations) {
+      if (annotation?.type !== 'url_citation' || !annotation.url) continue;
+      const citation = {
+        title: String(annotation.title ?? ''),
+        url: String(annotation.url)
+      };
+      citations.push(citation);
+      annotations.push({
+        ...citation,
+        startIndex: Number.isFinite(annotation.start_index) ? offset + annotation.start_index : null,
+        endIndex: Number.isFinite(annotation.end_index) ? offset + annotation.end_index : null
+      });
+    }
+    textParts.push(value);
+    offset += value.length + 1;
+  };
+  for (const step of Array.isArray(json?.steps) ? json.steps : []) {
+    if (step?.type === 'google_search_call') {
+      for (const query of step.arguments?.queries ?? []) suggestions.push(String(query));
+    }
+    if (step?.type === 'model_output') {
+      for (const block of step.content ?? []) {
+        if (block?.type === 'text') addText(block.text, block.annotations ?? []);
+      }
+    }
+  }
+  const candidate = json?.candidates?.[0];
+  if (candidate) {
+    const text = (candidate.content?.parts ?? []).map((part) => part.text ?? '').join('');
+    const metadata = candidate.groundingMetadata ?? {};
+    const chunks = metadata.groundingChunks ?? [];
+    for (const chunk of chunks) {
+      if (chunk?.web?.uri) citations.push({ title: String(chunk.web.title ?? ''), url: String(chunk.web.uri) });
+    }
+    for (const support of metadata.groundingSupports ?? []) {
+      const segment = support.segment ?? {};
+      for (const index of support.groundingChunkIndices ?? []) {
+        const chunk = chunks[index]?.web;
+        if (!chunk?.uri) continue;
+        annotations.push({
+          title: String(chunk.title ?? ''),
+          url: String(chunk.uri),
+          startIndex: Number.isFinite(segment.startIndex) ? segment.startIndex : null,
+          endIndex: Number.isFinite(segment.endIndex) ? segment.endIndex : null
+        });
+      }
+    }
+    for (const query of metadata.webSearchQueries ?? []) suggestions.push(String(query));
+    addText(text);
+  }
+  const uniqueCitations = [...new Map(citations.filter((entry) => entry.url).map((entry) => [entry.url, entry])).values()];
+  const uniqueSuggestions = [...new Set(suggestions.map((query) => query.trim()).filter(Boolean))].slice(0, 5);
+  return {
+    text: textParts.join('\n').trim(),
+    annotations,
+    citations: uniqueCitations,
+    suggestions: uniqueSuggestions
+  };
+}
+export function parseGeminiJanResponse(json, jan) {
+  const { text, annotations, citations, suggestions } = extractGeminiResponse(json);
+  if (!text || citations.length === 0) return null;
+  const nameMatch = text.match(/(?:^|\n)\s*(?:[-*・]\s*)?商品名\s*[:：]\s*(.+)/);
+  const name = cleanGeminiField(nameMatch?.[1]);
+  if (!nameMatch || isUnknownGeminiField(name) || name.length > 200 || name === jan) return null;
+  const compactText = text.replace(/[\s\-‐ー]/g, '');
+  if (!codeVariants(jan).some((variant) => compactText.includes(variant))) return null;
+  const nameIndex = nameMatch.index + nameMatch[0].indexOf(name);
+  const productCited = annotations.length === 0 || annotations.some((annotation) =>
+    !Number.isFinite(annotation.startIndex) || !Number.isFinite(annotation.endIndex) ||
+    (annotation.startIndex < nameIndex + name.length && annotation.endIndex > nameIndex));
+  if (!productCited) return null;
+  const brand = cleanGeminiField(text.match(/(?:^|\n)\s*(?:[-*・]\s*)?ブランド\s*[:：]\s*(.+)/)?.[1]);
+  const maker = isUnknownGeminiField(brand) ? '不明' : brand;
+  return {
+    jan,
+    name: stripInventoryStatus(name),
+    shortName: shortenProductName(name, [maker]),
+    maker,
+    price: null,
+    source: 'Gemini（Google検索・推定）',
+    imageUrl: '',
+    url: citations[0].url,
+    foundAt: new Date().toISOString(),
+    groundedText: text.slice(0, 1500),
+    citations: citations.slice(0, 3),
+    searchSuggestions: suggestions,
+    doNotCache: true
+  };
+}
+export async function fetchGeminiJan(jan, apiKey, options = {}) {
+  if (!apiKey || geminiCooldownRemainingMs() > 0) return null;
+  const fetchFn = options.fetchFn ?? fetch;
+  const model = options.model || 'gemini-3.5-flash-lite';
+  const variants = codeVariants(jan);
+  const grouped = jan.length === 13 ? jan[0] + ' ' + jan.slice(1, 7) + ' ' + jan.slice(7) : '';
+  const country = gs1Country(jan);
+  const prompt = [
+    'Identify the retail product for this barcode using Google Search.',
+    'Barcode: ' + jan,
+    'Search the exact code and these equivalent forms: ' + [...variants, grouped].filter(Boolean).join(', '),
+    'Code type: ' + classifyJanCode(jan).kind + (country ? ' (GS1 issuing country/region: ' + country + ')' : ''),
+    'Search in the relevant languages. Only identify the product if a cited source explicitly associates the exact code or an equivalent form with that product. Do not infer from the GS1 prefix, manufacturer, a nearby code, or a similar product.',
+    'If the exact association is not certain, output exactly: 不明',
+    'If identified, output exactly these three lines in Japanese and cite the source for the product identification:',
+    '商品名: <product name>',
+    'ブランド: <brand or manufacturer, or 不明>',
+    '根拠: コード <exact matched code> がこの商品に対応する',
+    'Do not include a price or image.'
+  ].join('\n');
+  try {
+    const response = await fetchFn('https://generativelanguage.googleapis.com/v1beta/interactions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+        'Api-Revision': '2026-05-20'
+      },
+      body: JSON.stringify({
+        model,
+        input: prompt,
+        tools: [{ type: 'google_search' }],
+        store: false,
+        generation_config: { max_output_tokens: 2048 }
+      }),
+      signal: AbortSignal.timeout(30000)
+    });
+    if (!response.ok) throw new Error('HTTP ' + response.status + ' for generativelanguage.googleapis.com');
+    return parseGeminiJanResponse(await response.json(), jan);
+  } catch (error) {
+    noteGeminiError(error);
+    throw error;
+  }
+}
+
+export async function lookupJan(jan, options = {}) {
+const { yahooAppId = '', rakutenAppId = '', braveToken = '', geminiApiKey = '', geminiModel = 'gemini-3.5-flash-lite', upcItemDbEnabled = true, upcItemDbMinIntervalMs = 10000, cache = null, fetchJsonFn, fetchTextFn, fetchGeminiFn } = options;
+const aeonEnabled = options.aeonEnabled ?? Boolean(fetchTextFn);
+if (cache && cache[jan]) {
+  if (String(cache[jan].source ?? '').startsWith('Gemini')) delete cache[jan];
+  else return {...cache[jan], fromCache: true};
+}
+if (jan.length === 18) return lookupJan(jan.slice(0, 13), options);
+if (jan.length === 20 && classifyJanCode(jan.slice(0, 13)).kind.startsWith('通常のJAN')) return lookupJan(jan.slice(0, 13), options);
+
+let result = null;
+if (jan.length === 13 && jan.startsWith('278')) {
+const hits = await fetchIsdnJan(jan, fetchTextFn).catch(() => []);
+const isdnResult = buildResult(jan, hits, '同人誌DB（ISDN）');
+if (isdnResult && cache) cache[jan] = isdnResult;
+return isdnResult;
+}
+if (jan.length === 20 || jan.length === 24 || (jan.length === 13 && jan.startsWith('192')) || classifyJanCode(jan).kind.includes('インストア')) return null;
+if (jan.length === 13 && (jan.startsWith('978') || jan.startsWith('979'))) {
+const hits = await fetchOpenBdJan(jan, fetchJsonFn).catch(() => []);
+result = buildResult(jan, hits, 'openBD（書誌情報）');
+if (!result) {
+const ndlHits = await fetchNdlIsbnJan(jan, fetchTextFn).catch(() => []);
+result = buildResult(jan, ndlHits, '国立国会図書館');
+}
+}
+if (!result) {
+// All product sources run in parallel; the winner is picked by the
+// established priority Yahoo > Rakuten > Aeon > Brave > Open Food Facts,
+// with UPCitemdb as the overseas-only last product source.
+const [yahooHits, rakutenHits, aeonHits, braveHits, offHits, upcHits] = await Promise.all([
+yahooAppId ? fetchYahooJan(jan, yahooAppId, fetchJsonFn).catch(() => []) : [],
+rakutenAppId ? fetchRakutenJan(jan, rakutenAppId, fetchJsonFn).catch(() => []) : [],
+aeonEnabled ? fetchAeonHokkaidoJan(jan, fetchTextFn).catch(() => []) : [],
+braveToken ? fetchBraveJan(jan, braveToken, fetchJsonFn).catch(() => []) : [],
+fetchOpenFactsJan(jan, fetchJsonFn).catch(() => []),
+upcItemDbEnabled && isOverseasEan(jan) ? fetchUpcItemDbJan(jan, fetchJsonFn, upcItemDbMinIntervalMs).catch(() => []) : []
+]);
+result = buildResult(jan, yahooHits, 'Yahoo!ショッピング')
+?? buildResult(jan, rakutenHits, '楽天市場')
+?? buildResult(jan, aeonHits, 'イオンネットスーパー')
+?? buildResult(jan, braveHits, 'Brave検索')
+?? buildResult(jan, offHits, 'Open Food Facts')
+?? buildResult(jan, upcHits, 'UPCitemdb');
+if (result && result.maker === '不明') {
+const brand = offHits.find((hit) => hit.brand)?.brand ?? upcHits.find((hit) => hit.brand)?.brand ?? '';
+if (brand) result = { ...result, maker: brand };
+}
+}
+if (!result && geminiApiKey) {
+result = await fetchGeminiJan(jan, geminiApiKey, { model: geminiModel, fetchFn: fetchGeminiFn }).catch(() => null);
+}
+if (result && cache && !result.doNotCache) cache[jan] = result;
+return result;
+}
+
+export function priceText(result) {
+if (!result?.price) return '不明（価格情報なし）';
+const price = result.price;
+const range = price.min.toLocaleString('ja-JP') + '〜' + price.max.toLocaleString('ja-JP') + '円';
+if (price.singleOnly) {
+return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' 単品' + price.count + '件の中央値（' + range + '）';
+}
+if (price.unitPrice) {
+const unit = price.packUnit || '本';
+return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.packCount + unit + 'ケース' + price.count + '件の中央値（1' + unit + 'あたり約' + price.unitPrice.toLocaleString('ja-JP') + '円）';
+}
+return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.count + '件の中央値（' + range + '）';
+}
+
+function markdownLink(label, url) {
+  const safeLabel = String(label ?? '').replace(/[\[\]]/g, '').trim().slice(0, 80) || url;
+  return '[' + safeLabel + '](' + url + ')';
+}
+
+export function buildEmbedFields(result, makerInfo = null) {
+const fields = [
+{ name: 'JAN', value: result.jan, inline: true }
+];
+if (result.maker && result.maker !== '不明') {
+fields.push({ name: 'ブランド', value: result.maker, inline: true });
+}
+fields.push(
+{ name: 'チェックデジット', value: isValidJanCheckDigit(result.jan) ? '✓ 一致' : '✗ 不一致', inline: true },
+{ name: 'コード種別', value: classifyJanCode(result.jan).kind, inline: true },
+{ name: '小売価格', value: priceText(result), inline: false }
+);
+if (makerInfo?.code) {
+fields.push({ name: 'メーカーコード', value: makerInfo.code + (makerInfo.owner ? '（持ち主：' + makerInfo.owner + '）' : ''), inline: false });
+}
+if (result.citations?.length) {
+fields.push({
+name: '出典',
+value: result.citations.slice(0, 3).map((citation) => markdownLink(citation.title || citation.url, citation.url)).join('\n').slice(0, 1024),
+inline: false
+});
+}
+if (result.searchSuggestions?.length) {
+fields.push({
+name: 'Google検索候補',
+value: result.searchSuggestions.slice(0, 5).map((query) => markdownLink(query, 'https://www.google.com/search?q=' + encodeURIComponent(query))).join('\n').slice(0, 1024),
+inline: false
+});
+}
+return fields;
+}
+
+export function buildJanEmbedData(result, makerInfo = null) {
+if (!result) return null;
+return {
+title: result.shortName,
+description: result.groundedText || (result.name && result.name !== result.shortName ? result.name : null),
+fields: buildEmbedFields(result, makerInfo),
+imageUrl: result.imageUrl || '',
+url: result.url || '',
+footer: result.source + (result.doNotCache ? ' / 価格・画像は未確認' : ' / ボタンで商品ラベル（情報＋写真＋バーコード）を印刷できます')
+};
+}
+
+export async function buildJanLabelBytes(result, imageBuffer = null, widthDots = 576) {
+const printer = new EscPosBuilder({ widthDots });
+printer.initialize();
+printer.align('center');
+if (imageBuffer) {
+await printer.image(imageBuffer, { maxWidth: widthDots, dither: 'ordered', enlarge: true });
+printer.feed(1);
+}
+printer.align('left');
+printer.bold(true);
+printer.size(2, 2);
+printer.line(result.shortName);
+printer.size(1, 1);
+printer.bold(false);
+if (result.maker && result.maker !== '不明') printer.line('ブランド：' + result.maker);
+printer.line('小売価格：' + priceText(result));
+printer.line('JAN ' + result.jan);
+printer.feed(1);
+if (result.jan.length === 13 || result.jan.length === 8) {
+printer.barcode(result.jan.length === 13 ? 'jan13' : 'jan8', result.jan, { height: 80, hri: 'below' });
+}
+printer.feed(2);
+printer.cut('partial');
+return printer.build();
+}
+
+export function formatJanReply(result) {
+if (!result) return null;
+const lines = [
+`JAN ${result.jan}`,
+`商品名：${result.shortName}`
+];
+if (result.maker && result.maker !== '不明') lines.push(`ブランド：${result.maker}`);
+if (result.price) {
+
+const price = result.price;
+const range = price.min.toLocaleString('ja-JP') + '〜' + price.max.toLocaleString('ja-JP') + '円';
+if (price.singleOnly) {
+lines.push('小売価格：約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' 単品' + price.count + '件の中央値（' + range + '）');
+} else if (price.unitPrice) {
+const unit = price.packUnit || '本';
+lines.push('小売価格：約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.packCount + unit + 'ケース' + price.count + '件の中央値（1' + unit + 'あたり約' + price.unitPrice.toLocaleString('ja-JP') + '円）');
+} else {
+lines.push('小売価格：約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.count + '件の中央値（' + range + '）');
+}
+} else {
+lines.push('小売価格：不明（価格情報なし）');
+}
+if (result.name && result.name!== result.shortName) {
+lines.push(`正式名称：${result.name}`);
+}
+if (result.citations?.length) {
+lines.push('出典：' + result.citations.slice(0, 3).map((citation) => citation.url).join(' '));
+}
+if (result.searchSuggestions?.length) {
+lines.push('Google検索候補：' + result.searchSuggestions.slice(0, 5).join(' / '));
+}
+return lines.join('\n');
+}

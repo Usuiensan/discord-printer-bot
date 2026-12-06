@@ -4,7 +4,11 @@ import { existsSync, readFileSync } from 'node:fs';
 import { renderVerticallyCenteredRaster } from './rasterText.js';
 import { wrapUnicodeText } from './textLayout.js';
 
-const DEFAULT_COLUMNS = 32;
+// Font A column capacity of the TM-T70II from the configured print
+// width (12-dot half cells): 416 dots -> 34 columns, 384 dots -> 32.
+function columnsForPrintWidth(printWidthDots) {
+  return Math.max(1, Math.floor((printWidthDots ?? 384) / 12));
+}
 const PROPERTY_LINE_RE = /^\s*\{([\s\S]*)\}\s*$/;
 const HORIZONTAL_LINE_RE = /^\s*-+\s*$/;
 const CUT_LINE_RE = /^\s*=+\s*$/;
@@ -82,7 +86,7 @@ function cleanReceiptLinePayload(value) {
 
 function createReceiptLineState(config) {
   return {
-    columns: DEFAULT_COLUMNS,
+    columns: columnsForPrintWidth(config.printWidthDots),
     printWidthDots: config.printWidthDots ?? 384,
     widthSpec: ['*'],
     border: 'space',

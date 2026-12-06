@@ -17,16 +17,38 @@ const BAYER_8X8 = [
 ];
 
 export class EscPosBuilder {
-  constructor({ widthDots = 384 } = {}) {
+  constructor({ widthDots = 384, rotate180 = false } = {}) {
     this.widthDots = widthDots;
+    this.rotate180 = rotate180;
+    this.currentAlign = 'left';
     this.parts = [];
-    this.raw(Buffer.from([ESC, 0x40]));
-    this.raw(Buffer.from([ESC, 0x33, 24]));
-    this.enableJapaneseMode();
+    if (rotate180) {
+      this.head = [];
+      this.groups = [{ segments: [], states: [], cut: null, preCutFeed: 0 }];
+      this.pending = [];
+      this.modalState = modalState(24);
+      this.pendingState = modalState(24);
+      this.pageBlock = null;
+      this.pageBlockState = null;
+      this.head.push(Buffer.from([ESC, 0x40]));
+      this.head.push(Buffer.from([ESC, 0x33, 24]));
+      this.head.push(Buffer.from([ESC, 0x52, 8]));
+      this.head.push(Buffer.from([FS, 0x43, 1]));
+      this.head.push(Buffer.from([FS, 0x26]));
+    } else {
+      this.raw(Buffer.from([ESC, 0x40]));
+      this.raw(Buffer.from([ESC, 0x33, 24]));
+      this.enableJapaneseMode();
+    }
   }
 
   raw(buffer) {
-    this.parts.push(Buffer.from(buffer));
+    const copy = Buffer.from(buffer);
+    if (this.rotate180) {
+      updateModalState(this.modalState, copy);
+      (this.pageBlock ?? this.pending).push(copy);
+    }
+    else this.parts.push(copy);
     return this;
   }
 
@@ -39,14 +61,17 @@ export class EscPosBuilder {
 
   align(value) {
     const map = { left: 0, center: 1, right: 2 };
+    this.currentAlign = Object.hasOwn(map, value) ? value : 'left';
     this.raw(Buffer.from([ESC, 0x61, map[value] ?? 0]));
     return this;
   }
 
   initialize() {
+    this.currentAlign = 'left';
     this.raw(Buffer.from([ESC, 0x40]));
     this.raw(Buffer.from([ESC, 0x33, 24]));
     this.enableJapaneseMode();
+    if (this.rotate180) this.raw(Buffer.from([ESC, 0x7b, 1]));
     return this;
   }
 
@@ -73,6 +98,7 @@ export class EscPosBuilder {
   }
 
   upsideDown(enabled) {
+    if (this.rotate180) return this;
     this.raw(Buffer.from([ESC, 0x7b, enabled ? 1 : 0]));
     return this;
   }
@@ -167,7 +193,15 @@ export class EscPosBuilder {
   }
 
   feed(lines = 1) {
-    this.raw(Buffer.alloc(Math.max(0, lines), LF));
+    const count = Math.max(0, lines);
+    this.raw(Buffer.alloc(count, LF));
+    if (this.rotate180 && count >= 1 && !this.pageBlock) {
+      this.groups.at(-1).segments.push(this.pending);
+      this.groups.at(-1).states ??= [];
+      this.groups.at(-1).states.push(this.pendingState);
+      this.pending = [];
+      this.pendingState = { ...this.modalState };
+    }
     return this;
   }
 
@@ -189,7 +223,22 @@ export class EscPosBuilder {
   }
 
   pageMode(enabled) {
+    if (this.rotate180 && enabled && !this.pageBlock) {
+      this.pageBlock = this.pending;
+      this.pageBlockState = this.pendingState;
+      this.pending = [];
+      this.pendingState = { ...this.modalState };
+    }
     this.raw(Buffer.from([ESC, enabled ? 0x4c : 0x53]));
+    if (this.rotate180 && !enabled && this.pageBlock) {
+      this.groups.at(-1).segments.push(this.pageBlock);
+      this.groups.at(-1).states ??= [];
+      this.groups.at(-1).states.push(this.pageBlockState);
+      this.pageBlock = null;
+      this.pageBlockState = null;
+      this.pending = [];
+      this.pendingState = { ...this.modalState };
+    }
     return this;
   }
 
@@ -279,11 +328,33 @@ export class EscPosBuilder {
       return this;
     }
 
-    this.feed(3);
+    if (this.rotate180) {
+      this.groups.at(-1).preCutFeed = 4;
+      return this.cutCommand(mode);
+    }
+
+    this.feed(4);
     return this.cutCommand(mode);
   }
 
   cutCommand(mode = 'partial') {
+    const command = mode === 'full'
+      ? Buffer.from([GS, 0x56, 0x41, 0])
+      : mode === 'partial3'
+        ? Buffer.from([ESC, 0x6d])
+        : Buffer.from([ESC, 0x69]);
+    if (this.rotate180) {
+      if (this.pending.length > 0) {
+        this.groups.at(-1).segments.push(this.pending);
+        this.groups.at(-1).states ??= [];
+        this.groups.at(-1).states.push(this.pendingState);
+        this.pending = [];
+        this.pendingState = { ...this.modalState };
+      }
+      this.groups.at(-1).cut = command;
+      this.groups.push({ segments: [], states: [], cut: null, preCutFeed: 0 });
+      return this;
+    }
     if (mode === 'full') {
       this.raw(Buffer.from([GS, 0x56, 0x41, 0]));
     } else if (mode === 'partial3') {
@@ -326,6 +397,7 @@ export class EscPosBuilder {
       throw new Error(`Unsupported 1D barcode type: ${type}`);
     }
 
+    const previousAlign = this.currentAlign;
     this.align('center');
     this.raw(Buffer.from([GS, 0x48, hriMap[hri] ?? hriMap.below]));
     this.raw(Buffer.from([GS, 0x77, Math.min(Math.max(width, 2), 6)]));
@@ -333,7 +405,7 @@ export class EscPosBuilder {
     this.raw(Buffer.from([GS, 0x6b, symbolType, data.length]));
     this.raw(data);
     this.feed(1);
-    this.align('left');
+    this.align(previousAlign);
     return this;
   }
 
@@ -353,6 +425,7 @@ export class EscPosBuilder {
     const pL = storeLength & 0xff;
     const pH = (storeLength >> 8) & 0xff;
 
+    const previousAlign = this.currentAlign;
     this.align('center');
     this.raw(Buffer.from([GS, 0x28, 0x6b, 0x04, 0x00, 0x31, 0x41, 0x32, 0x00]));
     this.raw(Buffer.from([GS, 0x28, 0x6b, 0x03, 0x00, 0x31, 0x43, safeModuleSize]));
@@ -361,7 +434,7 @@ export class EscPosBuilder {
     this.raw(data);
     this.raw(Buffer.from([GS, 0x28, 0x6b, 0x03, 0x00, 0x31, 0x51, 0x30]));
     this.feed(1);
-    this.align('left');
+    this.align(previousAlign);
     return this;
   }
 
@@ -369,6 +442,7 @@ export class EscPosBuilder {
     const data = Buffer.from(value, 'utf8');
     if (data.length === 0 || data.length > 928) return this;
 
+    const previousAlign = this.currentAlign;
     this.align('center');
     this.gsK(48, 67, Buffer.from([Math.min(Math.max(moduleWidth, 2), 8)]));
     this.gsK(48, 68, Buffer.from([Math.min(Math.max(rowHeight, 2), 8)]));
@@ -376,7 +450,7 @@ export class EscPosBuilder {
     this.gsK(48, 80, Buffer.concat([Buffer.from([48]), data]));
     this.gsK(48, 81, Buffer.from([48]));
     this.feed(1);
-    this.align('left');
+    this.align(previousAlign);
     return this;
   }
 
@@ -384,12 +458,13 @@ export class EscPosBuilder {
     const data = Buffer.from(value, 'utf8');
     if (data.length === 0 || data.length > 138) return this;
 
+    const previousAlign = this.currentAlign;
     this.align('center');
     this.gsK(50, 65, Buffer.from([Math.min(Math.max(mode, 2), 6)]));
     this.gsK(50, 80, Buffer.concat([Buffer.from([48]), data]));
     this.gsK(50, 81, Buffer.from([48]));
     this.feed(1);
-    this.align('left');
+    this.align(previousAlign);
     return this;
   }
 
@@ -406,13 +481,14 @@ export class EscPosBuilder {
     }
 
     const maxWidth = Math.min(Math.max(expandedStackedMaxWidth, 2), 384);
+    const previousAlign = this.currentAlign;
     this.align('center');
     this.gsK(51, 67, Buffer.from([Math.min(Math.max(moduleWidth, 2), 8)]));
     this.gsK(51, 71, Buffer.from([maxWidth & 0xff, (maxWidth >> 8) & 0xff]));
     this.gsK(51, 80, Buffer.concat([Buffer.from([48, symbolType]), data]));
     this.gsK(51, 81, Buffer.from([48]));
     this.feed(1);
-    this.align('left');
+    this.align(previousAlign);
     return this;
   }
 
@@ -442,6 +518,7 @@ export class EscPosBuilder {
     const compositeBytes = Buffer.from(compositeData, 'utf8');
     const maxWidth = Math.min(Math.max(expandedStackedMaxWidth, 2), 384);
 
+    const previousAlign = this.currentAlign;
     this.align('center');
     this.gsK(52, 67, Buffer.from([Math.min(Math.max(moduleWidth, 2), 8)]));
     this.gsK(52, 71, Buffer.from([maxWidth & 0xff, (maxWidth >> 8) & 0xff]));
@@ -449,7 +526,7 @@ export class EscPosBuilder {
     this.gsK(52, 80, Buffer.concat([Buffer.from([48, 49, 65]), compositeBytes]));
     this.gsK(52, 81, Buffer.from([48]));
     this.feed(1);
-    this.align('left');
+    this.align(previousAlign);
     return this;
   }
 
@@ -460,13 +537,13 @@ export class EscPosBuilder {
     return this;
   }
 
-  async image(inputBuffer, { maxWidth = this.widthDots, dither = 'ordered', threshold = 170 } = {}) {
+  async image(inputBuffer, { maxWidth = this.widthDots, dither = 'ordered', threshold = 170, enlarge = false } = {}) {
     const png = await sharp(inputBuffer, { animated: false })
       .rotate()
       .flatten({ background: '#ffffff' })
       .resize({
         width: maxWidth,
-        withoutEnlargement: true,
+        withoutEnlargement: !enlarge,
         fit: 'inside'
       })
       .grayscale()
@@ -474,12 +551,13 @@ export class EscPosBuilder {
       .toBuffer({ resolveWithObject: true });
 
     const { data, info } = png;
+    const pixels = this.rotate180 ? rotatePixels180(data, info.width, info.height) : data;
     const widthBytes = Math.ceil(info.width / 8);
     const raster = Buffer.alloc(widthBytes * info.height, 0x00);
 
     for (let y = 0; y < info.height; y += 1) {
       for (let x = 0; x < info.width; x += 1) {
-        const pixel = data[y * info.width + x];
+        const pixel = pixels[y * info.width + x];
         if (shouldPrintBlack(pixel, x, y, dither, threshold)) {
           const byteIndex = y * widthBytes + Math.floor(x / 8);
           raster[byteIndex] |= 0x80 >> (x % 8);
@@ -489,19 +567,35 @@ export class EscPosBuilder {
 
     const xL = widthBytes & 0xff;
     const xH = (widthBytes >> 8) & 0xff;
-    const yL = info.height & 0xff;
-    const yH = (info.height >> 8) & 0xff;
 
+    // GS v 0 は1コマンドで送れる縦ドット数に上限がある（Epson 仕様で最大4095）。
+    // 上限を超える画像を1コマンドで送ると、はみ出したラスターデータが
+    // コマンドとして解釈されず文字化け印刷になるため、帯状に分割して送る。
+    const MAX_RASTER_BAND_HEIGHT = 1024;
+
+    const previousAlign = this.currentAlign;
     this.align('center');
-    this.raw(Buffer.from([GS, 0x76, 0x30, 0x00, xL, xH, yL, yH]));
-    this.raw(raster);
+    for (let yOffset = 0; yOffset < info.height; yOffset += MAX_RASTER_BAND_HEIGHT) {
+      const bandHeight = Math.min(MAX_RASTER_BAND_HEIGHT, info.height - yOffset);
+      const yL = bandHeight & 0xff;
+      const yH = (bandHeight >> 8) & 0xff;
+      this.raw(Buffer.from([GS, 0x76, 0x30, 0x00, xL, xH, yL, yH]));
+      this.raw(raster.subarray(yOffset * widthBytes, (yOffset + bandHeight) * widthBytes));
+    }
     this.feed(1);
-    this.align('left');
+    this.align(previousAlign);
     return this;
   }
 
   cutWithFeed(mode = 'partial', lines = 3) {
     const feedLines = Math.max(0, Number.parseInt(lines, 10) || 0);
+    if (this.rotate180) {
+      this.groups.at(-1).preCutFeed = feedLines;
+      if (mode !== 'none') this.cutCommand(mode);
+      this.raw(Buffer.alloc(feedLines, LF));
+      return this;
+    }
+
     this.feed(feedLines);
     if (mode !== 'none') this.cutCommand(mode);
     this.feed(feedLines);
@@ -509,11 +603,103 @@ export class EscPosBuilder {
   }
 
   build() {
+    if (this.rotate180) {
+      const groups = this.groups.map(({ segments, states, cut, preCutFeed }) => ({
+        segments: [...segments],
+        states: [...states],
+        cut,
+        preCutFeed
+      }));
+      if (this.pageBlock) {
+        groups.at(-1).segments.push(this.pageBlock);
+        groups.at(-1).states.push(this.pageBlockState);
+      }
+      if (this.pending.length > 0) {
+        groups.at(-1).segments.push(this.pending);
+        groups.at(-1).states.push(this.pendingState);
+      }
+      return Buffer.concat([
+        ...this.head,
+        Buffer.from([ESC, 0x7b, 1]),
+        ...groups.flatMap(({ segments, states, cut, preCutFeed }) => [
+          ...segments.slice().reverse().flatMap((segment, index) => [
+            ...modalPreamble(states[segments.length - 1 - index]),
+            ...segment
+          ]),
+          ...(preCutFeed ? [Buffer.alloc(preCutFeed, LF)] : []),
+          ...(cut ? [cut] : [])
+        ])
+      ]);
+    }
     return Buffer.concat(this.parts);
   }
 }
 
 const CAN = 0x18;
+
+function modalState(lineSpacing) {
+  return {
+    font: 0,
+    bold: 0,
+    underline: 0,
+    invert: 0,
+    rotate90: 0,
+    smoothing: 0,
+    charSpacing: 0,
+    align: 0,
+    lineSpacing,
+    sizeMagW: 1,
+    sizeMagH: 1
+  };
+}
+
+function updateModalState(state, buffer) {
+  if (buffer.length === 2 && buffer[0] === ESC) {
+    if (buffer[1] === 0x40) Object.assign(state, modalState('default'));
+    if (buffer[1] === 0x32) state.lineSpacing = 'default';
+  } else if (buffer.length === 3 && buffer[0] === ESC) {
+    const value = buffer[2];
+    if (buffer[1] === 0x4d) state.font = value;
+    if (buffer[1] === 0x45) state.bold = value;
+    if (buffer[1] === 0x2d) state.underline = value;
+    if (buffer[1] === 0x21) {
+      state.font = value & 1;
+      state.bold = (value >> 3) & 1;
+      state.underline = (value >> 7) & 1;
+      state.sizeMagW = value & 0x20 ? 2 : 1;
+      state.sizeMagH = value & 0x10 ? 2 : 1;
+    }
+    if (buffer[1] === 0x61) state.align = value;
+    if (buffer[1] === 0x33) state.lineSpacing = value;
+    if (buffer[1] === 0x20) state.charSpacing = value;
+    if (buffer[1] === 0x56) state.rotate90 = value;
+    if (buffer[1] === 0x32) state.lineSpacing = 'default';
+  } else if (buffer.length === 3 && buffer[0] === GS) {
+    if (buffer[1] === 0x42) state.invert = buffer[2];
+    if (buffer[1] === 0x62) state.smoothing = buffer[2];
+    if (buffer[1] === 0x21) {
+      state.sizeMagW = ((buffer[2] >> 4) & 7) + 1;
+      state.sizeMagH = (buffer[2] & 7) + 1;
+    }
+  }
+}
+
+function modalPreamble(state) {
+  return [
+    state.lineSpacing === 'default'
+      ? Buffer.from([ESC, 0x32])
+      : Buffer.from([ESC, 0x33, state.lineSpacing]),
+    Buffer.from([ESC, 0x20, state.charSpacing]),
+    Buffer.from([ESC, 0x61, state.align]),
+    Buffer.from([ESC, 0x4d, state.font]),
+    Buffer.from([ESC, 0x45, state.bold]),
+    Buffer.from([ESC, 0x2d, state.underline]),
+    Buffer.from([GS, 0x42, state.invert]),
+    Buffer.from([ESC, 0x56, state.rotate90]),
+    Buffer.from([GS, 0x62, state.smoothing]),
+    Buffer.from([GS, 0x21, ((state.sizeMagW - 1) << 4) | (state.sizeMagH - 1)])
+  ];
+}
 
 function clampByte(value) {
   const number = Number.parseInt(value, 10);
@@ -671,4 +857,14 @@ function shouldPrintBlack(pixel, x, y, dither, configuredThreshold = 170) {
 
   const threshold = ((BAYER_8X8[y % 8][x % 8] + 0.5) / 64) * 255;
   return pixel < threshold;
+}
+
+function rotatePixels180(data, width, height) {
+  const rotated = Buffer.alloc(data.length);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      rotated[(height - 1 - y) * width + (width - 1 - x)] = data[y * width + x];
+    }
+  }
+  return rotated;
 }

@@ -4,6 +4,7 @@ import { constants as fsConstants } from 'node:fs';
 import { mkdir, open, readdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createConnection } from 'node:net';
 import os from 'node:os';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -25,6 +26,7 @@ const HARD_PRINTER_PROBLEMS = new Set([
   'トナー不足',
   'トナー切れ',
   'ドア/カバーオープン',
+  'カバーオープン',
   '紙詰まり',
   'サービス要求',
   '排紙トレイ満杯',
@@ -33,25 +35,58 @@ const HARD_PRINTER_PROBLEMS = new Set([
 const WARNING_ONLY_PRINTER_PROBLEMS = new Set([
   'レシート用紙残量少'
 ]);
-const LINUX_STATUS_REQUESTS = [
+const ESCPOS_STATUS_REQUESTS = [
   ['printer', 1],
   ['offline', 2],
   ['error', 3],
   ['paper', 4]
 ];
 
+let deviceAccessQueue = Promise.resolve();
+
+let activePrintCount = 0;
+
+export function isPrintInProgress() {
+  return activePrintCount > 0;
+}
+
+function withDeviceAccess(operation) {
+  const run = deviceAccessQueue.then(operation);
+  deviceAccessQueue = run.catch(() => {});
+  return run;
+}
+
 export async function sendRawToPrinter(bytes, printerName, options = {}) {
+  return withDeviceAccess(async () => {
+    activePrintCount += 1;
+    try {
+      return await sendRawToPrinterNow(bytes, printerName, options);
+    } finally {
+      activePrintCount -= 1;
+    }
+  });
+}
+
+async function sendRawToPrinterNow(bytes, printerName, options = {}) {
   const backend = resolvePrinterBackend(options);
   if (backend === 'bridge') {
     await sendRawToPrintBridge(bytes, printerName, options);
     return;
   }
   if (backend === 'linux-usb') {
-    await sendRawToLinuxUsbPrinter(bytes, options);
+    await sendRawToLinuxUsbPrinterNow(bytes, options);
+    return;
+  }
+  if (backend === 'network') {
+    await sendRawToNetworkPrinterNow(bytes, options);
+    return;
+  }
+  if (backend === 'epos') {
+    await sendRawToEposPrinterNow(bytes, options);
     return;
   }
 
-  await sendRawToLocalPrinter(bytes, printerName, options);
+  await sendRawToLocalPrinterNow(bytes, printerName, options);
 }
 
 function resolvePrinterBackend(options = {}) {
@@ -61,6 +96,10 @@ function resolvePrinterBackend(options = {}) {
 }
 
 export async function sendRawToLocalPrinter(bytes, printerName, options = {}) {
+  return withDeviceAccess(() => sendRawToLocalPrinterNow(bytes, printerName, options));
+}
+
+async function sendRawToLocalPrinterNow(bytes, printerName, options = {}) {
   const dir = join(os.tmpdir(), 'discord-printer-bot');
   await mkdir(dir, { recursive: true });
   const filePath = join(dir, `${randomUUID()}.bin`);
@@ -68,7 +107,7 @@ export async function sendRawToLocalPrinter(bytes, printerName, options = {}) {
 
   try {
     await retryPrintOperation(async () => {
-      await assertPrinterReady(printerName, options);
+      await assertPrinterReadyNow(printerName, options);
       await runPowerShell([
         '-ExecutionPolicy',
         'Bypass',
@@ -89,7 +128,11 @@ export async function sendRawToLocalPrinter(bytes, printerName, options = {}) {
 }
 
 export async function assertPrinterReady(printerName, options = {}) {
-  const problems = (await checkPrinterProblems(printerName, options))
+  return withDeviceAccess(() => assertPrinterReadyNow(printerName, options));
+}
+
+async function assertPrinterReadyNow(printerName, options = {}) {
+  const problems = (await checkPrinterProblemsNow(printerName, options))
     .filter((problem) => !WARNING_ONLY_PRINTER_PROBLEMS.has(problem));
   if (problems.length > 0) {
     throw printerStatusError('プリンタエラー', problems);
@@ -97,6 +140,10 @@ export async function assertPrinterReady(printerName, options = {}) {
 }
 
 export async function checkPrinterProblems(printerName, options = {}) {
+  return withDeviceAccess(() => checkPrinterProblemsNow(printerName, options));
+}
+
+async function checkPrinterProblemsNow(printerName, options = {}) {
   const backend = resolvePrinterBackend(options);
   if (backend === 'bridge') {
     return checkPrintBridgeProblems(printerName, options);
@@ -104,14 +151,52 @@ export async function checkPrinterProblems(printerName, options = {}) {
   if (backend === 'linux-usb') {
     return checkLinuxUsbPrinterProblems(options);
   }
+  if (backend === 'network') {
+    return checkNetworkPrinterProblems(options);
+  }
+  if (backend === 'epos') {
+    return checkEposPrinterProblems(options);
+  }
 
-  return checkLocalPrinterProblems(printerName, options);
+  return checkLocalPrinterProblemsNow(printerName, options);
 }
 
 export async function repairPrinterConnection(printerName, options = {}) {
-  if (resolvePrinterBackend(options) !== 'linux-usb') {
-    const problems = await checkPrinterProblems(printerName, options);
-    return { backend: resolvePrinterBackend(options), devicePath: null, problems };
+  return withDeviceAccess(() => repairPrinterConnectionNow(printerName, options));
+}
+
+async function repairPrinterConnectionNow(printerName, options = {}) {
+  const backend = resolvePrinterBackend(options);
+  if (backend === 'network') {
+    const target = resolveNetworkPrinterTarget(options);
+    try {
+      const status = await getNetworkPrinterStatus(options);
+      return {
+        backend,
+        devicePath: `${target.host}:${target.port}`,
+        problems: describeEscposRealtimeStatus(status)
+      };
+    } catch (error) {
+      throw new Error(`ネットワークプリンターへ接続できませんでした: ${error.message}`);
+    }
+  }
+  if (backend === 'epos') {
+    const target = resolveEposPrinterTarget(options);
+    try {
+      const result = await postEposPrint(Buffer.alloc(0), options);
+      const problems = describeEposResultProblems(result);
+      return {
+        backend,
+        devicePath: `${target.host}:${target.httpPort}/${target.deviceId}`,
+        problems
+      };
+    } catch (error) {
+      throw new Error(`ePOSプリンターへ接続できませんでした: ${error.message}`);
+    }
+  }
+  if (backend !== 'linux-usb') {
+    const problems = await checkPrinterProblemsNow(printerName, options);
+    return { backend, devicePath: null, problems };
   }
 
   const candidates = await linuxPrinterDeviceCandidates(options);
@@ -130,16 +215,58 @@ export async function repairPrinterConnection(printerName, options = {}) {
 }
 
 export async function verifyPrinterCanBeEjected(printerName, options = {}) {
-  const problems = await checkPrinterProblems(printerName, options);
-  return { backend: resolvePrinterBackend(options), problems };
+  return withDeviceAccess(async () => {
+    const problems = await checkPrinterProblemsNow(printerName, options);
+    return { backend: resolvePrinterBackend(options), problems };
+  });
 }
 
 export async function sendRawToLinuxUsbPrinter(bytes, options = {}) {
+  return withDeviceAccess(() => sendRawToLinuxUsbPrinterNow(bytes, options));
+}
+
+async function sendRawToLinuxUsbPrinterNow(bytes, options = {}) {
   await retryPrintOperation(async () => {
-    await assertPrinterReady('', options);
+    await assertPrinterReadyNow('', options);
     await writeLinuxUsbDevice(resolveLinuxPrinterDevice(options), bytes);
   }, options);
   await waitForPrinterSettled('', options);
+}
+
+export async function sendRawToNetworkPrinter(bytes, options = {}) {
+  return withDeviceAccess(() => sendRawToNetworkPrinterNow(bytes, options));
+}
+
+async function sendRawToNetworkPrinterNow(bytes, options = {}) {
+  await retryPrintOperation(async () => {
+    await assertPrinterReadyNow('', options);
+    await writeNetworkPrinter(bytes, options);
+  }, options);
+  await waitForPrinterSettled('', options);
+}
+
+export async function sendRawToEposPrinter(bytes, options = {}) {
+  return withDeviceAccess(() => sendRawToEposPrinterNow(bytes, options));
+}
+
+async function sendRawToEposPrinterNow(bytes, options = {}) {
+  await retryPrintOperation(async () => {
+    await assertPrinterReadyNow('', options);
+    const result = await postEposPrint(bytes, options);
+    if (result.success && result.printJobId && (result.status & 0x00000002) === 0) {
+      const error = new Error('ePOS印刷はスプーラー登録のみで完了未確認です。再送せず紙面を確認してください');
+      error.retryable = false;
+      throw error;
+    }
+    if (!result.success) {
+      const problems = describeEposStatus(result.status);
+      const detail = [result.code, ...problems].filter(Boolean).join(' / ');
+      const error = new Error(`ePOS印刷に失敗しました${detail ? `: ${detail}` : ''}`);
+      error.retryable = false;
+      error.printerProblems = problems;
+      throw error;
+    }
+  }, options);
 }
 
 async function checkLinuxUsbPrinterProblems(options = {}) {
@@ -153,7 +280,33 @@ async function checkLinuxUsbPrinterProblems(options = {}) {
   }
 }
 
+async function checkNetworkPrinterProblems(options = {}) {
+  if (options.networkStatusEnabled === false) return [];
+  try {
+    const status = await getNetworkPrinterStatus(options);
+    return describeEscposRealtimeStatus(status);
+  } catch (error) {
+    console.warn(`Network printer status check failed: ${error.message}`);
+    return ['オフライン'];
+  }
+}
+
+async function checkEposPrinterProblems(options = {}) {
+  if (options.eposStatusEnabled === false) return [];
+  try {
+    const result = await postEposPrint(Buffer.alloc(0), options);
+    return describeEposResultProblems(result);
+  } catch (error) {
+    console.warn(`ePOS printer status check failed: ${error.message}`);
+    return ['オフライン'];
+  }
+}
+
 export async function checkLocalPrinterProblems(printerName, options = {}) {
+  return withDeviceAccess(() => checkLocalPrinterProblemsNow(printerName, options));
+}
+
+async function checkLocalPrinterProblemsNow(printerName, options = {}) {
   if (options.oposStatusEnabled && options.oposLogicalName) {
     try {
       const oposStatus = await getOposStatus(options.oposLogicalName, options.oposClaimTimeoutMs);
@@ -212,15 +365,28 @@ async function getLinuxUsbPrinterStatus(options = {}) {
   const devicePath = resolveLinuxPrinterDevice(options);
   const timeoutMs = Math.max(100, Number.parseInt(options.linuxStatusTimeoutMs ?? 1000, 10) || 1000);
   const flags = fsConstants.O_RDWR | fsConstants.O_NONBLOCK;
-  const handle = await open(devicePath, flags);
+  const handle = await openPrinterDevice(devicePath, flags);
   try {
     const status = {};
-    for (const [name, request] of LINUX_STATUS_REQUESTS) {
+    for (const [name, request] of ESCPOS_STATUS_REQUESTS) {
       status[name] = await readEscposRealtimeStatusByte(handle, request, timeoutMs);
     }
     return status;
   } finally {
     await handle.close();
+  }
+}
+
+async function openPrinterDevice(devicePath, flags) {
+  // usblp は同時オープンを1つしか許さないため、監視チェック等との
+  // 一瞬の競合 (EBUSY) では即オフライン扱いにせず短くリトライする。
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await open(devicePath, flags);
+    } catch (error) {
+      if (error?.code !== 'EBUSY' || attempt >= 10) throw error;
+      await sleep(150);
+    }
   }
 }
 
@@ -242,7 +408,7 @@ async function readEscposRealtimeStatusByte(handle, request, timeoutMs) {
   throw new Error(`ESC/POS status response timed out for DLE EOT ${request}`);
 }
 
-function describeEscposRealtimeStatus(status) {
+export function describeEscposRealtimeStatus(status) {
   const problems = [];
   const printer = Number(status.printer ?? 0);
   const offline = Number(status.offline ?? 0);
@@ -279,11 +445,334 @@ export async function linuxPrinterDeviceCandidates(options = {}) {
   return Array.from(new Set(candidates));
 }
 
+function positiveIntOption(value, fallback) {
+  const parsed = Number.parseInt(value ?? fallback, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function normalizePrinterHost(value) {
+  return String(value ?? '')
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/.*$/, '');
+}
+
+function resolveNetworkPrinterTarget(options = {}) {
+  const host = normalizePrinterHost(options.networkPrinterHost);
+  if (!host) {
+    const error = new Error('NETWORK_PRINTER_HOST is required for network printer backend');
+    error.retryable = false;
+    throw error;
+  }
+  const port = positiveIntOption(options.networkPrinterPort, 9100);
+  if (port > 65535) {
+    const error = new Error('NETWORK_PRINTER_PORT must be between 1 and 65535');
+    error.retryable = false;
+    throw error;
+  }
+  return { host, port };
+}
+
+function resolveEposPrinterTarget(options = {}) {
+  const host = normalizePrinterHost(options.eposPrinterHost || options.networkPrinterHost);
+  if (!host) {
+    const error = new Error('EPOS_PRINTER_HOST or NETWORK_PRINTER_HOST is required for epos printer backend');
+    error.retryable = false;
+    throw error;
+  }
+  const httpPort = positiveIntOption(options.eposHttpPort, 80);
+  if (httpPort > 65535) {
+    const error = new Error('EPOS_HTTP_PORT must be between 1 and 65535');
+    error.retryable = false;
+    throw error;
+  }
+  return {
+    host,
+    httpPort,
+    deviceId: String(options.eposDeviceId || 'local_printer').trim() || 'local_printer',
+    timeoutMs: positiveIntOption(options.eposTimeoutMs, 10000),
+    httpTimeoutMs: positiveIntOption(options.eposHttpTimeoutMs, 15000)
+  };
+}
+
+function connectTcpPrinter(target, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const socket = createConnection({ host: target.host, port: target.port });
+    const timer = setTimeout(() => {
+      const error = new Error(`connection timed out after ${timeoutMs}ms`);
+      error.code = 'ETIMEDOUT';
+      socket.destroy(error);
+    }, timeoutMs);
+    const onError = (error) => {
+      clearTimeout(timer);
+      reject(error);
+    };
+    socket.once('error', onError);
+    socket.once('connect', () => {
+      clearTimeout(timer);
+      socket.removeListener('error', onError);
+      resolve(socket);
+    });
+  });
+}
+
+export function parseEscposRealtimeStatusBytes(bytes) {
+  const buffer = Buffer.from(bytes);
+  if (buffer.length < ESCPOS_STATUS_REQUESTS.length) {
+    throw new Error(`ESC/POS status response too short: ${buffer.length} byte(s)`);
+  }
+  const status = {};
+  ESCPOS_STATUS_REQUESTS.forEach(([name], index) => {
+    const byte = buffer[index];
+    if ((byte & 0x93) !== 0x12) {
+      throw new Error(`Invalid ESC/POS status byte for ${name}: 0x${byte.toString(16).padStart(2, '0')}`);
+    }
+    status[name] = byte;
+  });
+  return status;
+}
+
+async function getNetworkPrinterStatus(options = {}) {
+  const target = resolveNetworkPrinterTarget(options);
+  const timeoutMs = positiveIntOption(options.networkStatusTimeoutMs, 1000);
+  const socket = await connectTcpPrinter(target, timeoutMs);
+  try {
+    const received = [];
+    let notify = null;
+    let socketError = null;
+    socket.on('data', (chunk) => {
+      received.push(...chunk);
+      notify?.();
+    });
+    socket.on('error', (error) => {
+      socketError = error;
+      notify?.();
+    });
+    socket.on('close', () => notify?.());
+
+    for (const [, request] of ESCPOS_STATUS_REQUESTS) {
+      const expected = received.length + 1;
+      socket.write(Buffer.from([0x10, 0x04, request]));
+      const deadline = Date.now() + timeoutMs;
+      while (received.length < expected) {
+        if (socketError) throw socketError;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new Error(`ESC/POS status response timed out for DLE EOT ${request}`);
+        }
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, remaining);
+          notify = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+        notify = null;
+      }
+    }
+    return parseEscposRealtimeStatusBytes(received.slice(0, ESCPOS_STATUS_REQUESTS.length));
+  } finally {
+    socket.destroy();
+  }
+}
+
+async function writeNetworkPrinter(bytes, options = {}) {
+  const target = resolveNetworkPrinterTarget(options);
+  const timeoutMs = positiveIntOption(options.networkPrinterTimeoutMs, 5000);
+  let socket;
+  try {
+    socket = await connectTcpPrinter(target, timeoutMs);
+  } catch (cause) {
+    const error = new Error(
+      `ネットワークプリンターへ接続できませんでした (${target.host}:${target.port}): ${cause.message}`
+    );
+    error.retryable = true;
+    error.cause = cause;
+    throw error;
+  }
+
+  const payload = Buffer.from(bytes);
+  try {
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        const error = new Error(`送信が${timeoutMs}ms以内に完了しませんでした`);
+        error.code = 'ETIMEDOUT';
+        socket.destroy(error);
+        reject(error);
+      }, timeoutMs);
+      const fail = (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      };
+      socket.once('error', fail);
+      // ここから先は印刷データが届いている可能性があるため、失敗しても再送しない。
+      socket.write(payload, (writeError) => {
+        if (writeError) {
+          fail(writeError);
+          return;
+        }
+        socket.end(() => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    });
+  } catch (cause) {
+    const error = new Error(
+      `ネットワーク印刷の結果が不明です。再送せず紙面を確認してください (${target.host}:${target.port}): ${cause.message}`
+    );
+    error.retryable = false;
+    error.cause = cause;
+    throw error;
+  } finally {
+    socket.destroy();
+  }
+}
+
+export function buildEposPrintRequest(bytes) {
+  const payload = Buffer.from(bytes);
+  const print = payload.length === 0
+    ? '<epos-print xmlns="http://www.epson-pos.com/schemas/2011/03/epos-print"/>'
+    : '<epos-print xmlns="http://www.epson-pos.com/schemas/2011/03/epos-print">'
+      + `<command>${payload.toString('hex')}</command></epos-print>`;
+  return '<?xml version="1.0" encoding="utf-8"?>'
+    + '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">'
+    + `<s:Body>${print}</s:Body></s:Envelope>`;
+}
+
+function decodeXmlAttribute(value) {
+  return String(value ?? '')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+export function parseEposPrintResponse(xml) {
+  const text = String(xml ?? '').replace(/<!--[\s\S]*?-->/g, '');
+  const body = text.match(/<(?:[A-Za-z_][\w.-]*:)?Body\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?Body\s*>/i);
+  const scope = body ? body[1] : '';
+  const responseTag = scope.match(/<(?:[A-Za-z_][\w.-]*:)?response\b([^>]*)\/?\s*>/i);
+  if (!responseTag) {
+    throw new Error('ePOS response element was not found');
+  }
+  const attributes = {};
+  for (const match of responseTag[1].matchAll(/([A-Za-z_][\w.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+    attributes[match[1].toLowerCase()] = decodeXmlAttribute(match[2] ?? match[3] ?? '');
+  }
+  const successRaw = String(attributes.success ?? '').trim().toLowerCase();
+  if (!['true', '1', 'false', '0'].includes(successRaw)) {
+    throw new Error(`Invalid ePOS success value: ${attributes.success ?? '(missing)'}`);
+  }
+  const statusRaw = String(attributes.status ?? '0').trim();
+  const status = /^0x[0-9a-f]+$/i.test(statusRaw)
+    ? Number.parseInt(statusRaw, 16)
+    : Number(statusRaw);
+  if (!Number.isFinite(status)) {
+    throw new Error(`Invalid ePOS status value: ${attributes.status}`);
+  }
+  return {
+    success: successRaw === 'true' || successRaw === '1',
+    code: attributes.code ?? '',
+    status: status >>> 0,
+    battery: attributes.battery ?? '',
+    printJobId: attributes.printjobid ?? ''
+  };
+}
+
+export function describeEposStatus(status) {
+  const value = Number(status ?? 0) >>> 0;
+  const problems = [];
+  if ((value & 0x00000001) !== 0) problems.push('オフライン');
+  if ((value & 0x00000008) !== 0) problems.push('オフライン');
+  if ((value & 0x00000020) !== 0) problems.push('カバーオープン');
+  if ((value & 0x00000100) !== 0) problems.push('使用不可');
+  if ((value & 0x00000400) !== 0) problems.push('サービス要求');
+  if ((value & 0x00000800) !== 0) problems.push('サービス要求');
+  if ((value & 0x00002000) !== 0) problems.push('サービス要求');
+  if ((value & 0x00004000) !== 0) problems.push('エラー');
+  if ((value & 0x00020000) !== 0) problems.push('レシート用紙残量少');
+  if ((value & 0x00080000) !== 0) problems.push('用紙切れ');
+  if ((value & 0x80000000) !== 0) problems.push('使用不可');
+  return Array.from(new Set(problems));
+}
+
+function describeEposResultProblems(result) {
+  const problems = describeEposStatus(result.status);
+  if (!result.success) {
+    problems.push(result.code ? `ePOSエラー: ${result.code}` : 'ePOSエラー');
+  }
+  return Array.from(new Set(problems));
+}
+
+async function postEposPrint(bytes, options = {}) {
+  const target = resolveEposPrinterTarget(options);
+  const url = new URL(`http://${target.host}/cgi-bin/epos/service.cgi`);
+  url.port = String(target.httpPort);
+  url.searchParams.set('devid', target.deviceId);
+  url.searchParams.set('timeout', String(target.timeoutMs));
+  const httpTimeoutMs = Math.max(target.httpTimeoutMs, target.timeoutMs + 1000);
+  const isPrintData = Buffer.from(bytes).length > 0;
+
+  let response;
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'text/xml; charset=utf-8',
+        soapaction: '""'
+      },
+      body: buildEposPrintRequest(bytes),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(httpTimeoutMs)
+    });
+  } catch (cause) {
+    const causeCode = cause?.cause?.code ?? cause?.code;
+    const notSent = ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN'].includes(causeCode);
+    const error = new Error(
+      isPrintData && !notSent
+        ? `ePOS印刷の結果が不明です。再送せず紙面を確認してください: ${cause.message}`
+        : `ePOSプリンターへ接続できませんでした: ${cause.message}`
+    );
+    error.retryable = notSent;
+    error.cause = cause;
+    throw error;
+  }
+
+  const body = await response.text();
+  if (!response.ok) {
+    const error = new Error(`ePOS HTTP ${response.status} ${response.statusText}`.trim());
+    error.retryable = false;
+    throw error;
+  }
+  try {
+    return parseEposPrintResponse(body);
+  } catch (cause) {
+    const error = new Error(
+      isPrintData
+        ? `ePOS印刷の結果が不明です。再送せず紙面を確認してください: ${cause.message}`
+        : `ePOS応答を解析できませんでした: ${cause.message}`
+    );
+    error.retryable = false;
+    error.cause = cause;
+    throw error;
+  }
+}
+
 async function checkPrintBridgeProblems(printerName, options) {
   const url = printBridgeUrl(options, '/status');
   url.searchParams.set('printerName', printerName);
   const response = await fetch(url, {
-    headers: printBridgeHeaders(options)
+    headers: printBridgeHeaders(options),
+    signal: AbortSignal.timeout(positiveIntOption(options.printBridgeStatusTimeoutMs, 5000))
   });
   const body = await readJsonResponse(response);
 
@@ -375,7 +864,7 @@ function printerStatusError(prefix, problems) {
 }
 
 function isRetryablePrintError(error) {
-  if (error?.retryable) return true;
+  if (typeof error?.retryable === 'boolean') return error.retryable;
   const message = String(error?.message ?? error);
   return [
     '印刷中止中',
@@ -406,7 +895,7 @@ async function waitForPrinterSettled(printerName, options = {}) {
   const delayMs = Math.max(100, Number.parseInt(options.printRetryDelayMs ?? 1500, 10) || 1500);
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    const problems = (await checkPrinterProblems(printerName, options))
+    const problems = (await checkPrinterProblemsNow(printerName, options))
       .filter((problem) => !WARNING_ONLY_PRINTER_PROBLEMS.has(problem));
     const transientProblems = problems.filter((problem) => RETRYABLE_PRINTER_PROBLEMS.has(problem));
     const hardProblems = problems.filter((problem) => HARD_PRINTER_PROBLEMS.has(problem));
@@ -420,6 +909,10 @@ async function waitForPrinterSettled(printerName, options = {}) {
 
     if (attempt < attempts) {
       await sleep(delayMs);
+    } else if (transientProblems.length > 0) {
+      const error = printerStatusError('プリンタエラー', transientProblems);
+      error.retryable = false;
+      throw error;
     }
   }
 }

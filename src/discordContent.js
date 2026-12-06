@@ -1,10 +1,12 @@
 import emojiRegex from 'emoji-regex';
+import iconv from 'iconv-lite';
 import sharp from 'sharp';
 import { existsSync, readFileSync } from 'node:fs';
 import { EscPosBuilder, normalizePrinterTextDetailed } from './escpos.js';
 import { appendReceiptLine, extractReceiptLineMessage, renderReceiptLinePreview } from './receiptLineContent.js';
-import { appendSymbolItems, extractSymbolMessageCommands, formatSymbolPreviewLines } from './symbolContent.js';
+import { appendSymbolItems, extractSymbolMessageCommands, formatSymbolPreviewLines, SYMBOL_MARKER_RE, SYMBOL_MARKERS_RE } from './symbolContent.js';
 import { renderVerticallyCenteredRaster } from './rasterText.js';
+import { renderDotPreviewPng } from './dotPreview.js';
 import { wrapUnicodeText } from './textLayout.js';
 
 const CUSTOM_EMOJI_RE = /<a?:([a-zA-Z0-9_]+):(\d+)>/g;
@@ -85,10 +87,10 @@ export async function buildPrintJob(message, config, options = {}) {
   };
   const noteCommand = parseNoteMessageCommand(printableMessage.content, config.messageCommandPrefix);
   if (noteCommand) {
-    return buildNotePrintJob(noteCommand, config);
+    return buildNotePrintJob(noteCommand, config, options);
   }
 
-  const printer = new EscPosBuilder({ widthDots: config.printWidthDots });
+  const printer = new EscPosBuilder({ widthDots: config.printWidthDots, rotate180: config.printRotate180 });
   const warnings = [];
   const textPrintImages = [];
 
@@ -106,7 +108,7 @@ export async function buildPrintJob(message, config, options = {}) {
     const jobConfig = imageModeConfig(config, unsupportedChars);
     if (unsupportedChars.length > 0) warnings.push(imageModeWarning(unsupportedChars));
     await appendReceiptLine(printer, receiptLineDocument, jobConfig, warnings, { textPrintImages });
-    printer.cut(config.cutMode);
+    if (options.omitCut !== true) printer.cut(config.cutMode);
     return {
       bytes: printer.build(),
       warnings,
@@ -116,7 +118,7 @@ export async function buildPrintJob(message, config, options = {}) {
 
   const symbolExtraction = extractSymbolMessageCommands(printableMessage.content ?? '', config.messageCommandPrefix);
   const contentMessage = symbolExtraction.commands.length > 0
-    ? { ...printableMessage, content: symbolExtraction.text }
+    ? { ...printableMessage, content: symbolExtraction.markedText }
     : printableMessage;
   const { text, imageItems, urls } = await extractMessageContent(contentMessage, config);
   const unsupportedChars = await collectJobUnsupportedCharacters(contentMessage, text, imageItems, config);
@@ -132,7 +134,8 @@ export async function buildPrintJob(message, config, options = {}) {
     prefix: config.messageCommandPrefix,
     imageItems,
     imageState,
-    textPrintImages
+    textPrintImages,
+    symbolCommands: symbolExtraction.commands
   });
 
   if (config.printUrlQr && urls.length > 0) {
@@ -148,15 +151,11 @@ export async function buildPrintJob(message, config, options = {}) {
   await printStickers(printer, message, jobConfig, warnings, textPrintImages);
   await printForwardedSnapshots(printer, message, jobConfig, warnings, textPrintImages);
 
-  if (symbolExtraction.commands.length > 0) {
-    await appendSymbolItems(printer, symbolExtraction.commands, config);
-  }
-
   if (!(await hasPrintableMessageContent(contentMessage, config)) && symbolExtraction.commands.length === 0) {
     printTextLine(printer, '[印刷できる本文がありません]', warnings);
   }
 
-  printer.cut(config.cutMode);
+  if (options.omitCut !== true) printer.cut(config.cutMode);
 
   return {
     bytes: printer.build(),
@@ -191,8 +190,8 @@ export function parseNoteMessageCommand(content, prefix = '!') {
   };
 }
 
-async function buildNotePrintJob(noteCommand, config) {
-  const printer = new EscPosBuilder({ widthDots: config.printWidthDots });
+async function buildNotePrintJob(noteCommand, config, options = {}) {
+  const printer = new EscPosBuilder({ widthDots: config.printWidthDots, rotate180: config.printRotate180 });
   const printImages = [];
   const segments = splitNoteCutCommands(noteCommand.text);
 
@@ -212,7 +211,7 @@ async function buildNotePrintJob(noteCommand, config) {
       printer.cutWithFeed(segment.cutMode, config.cutFeedLines ?? 3);
     }
   }
-  printer.cut(config.cutMode);
+  if (options.omitCut !== true) printer.cut(config.cutMode);
 
   return {
     bytes: printer.build(),
@@ -245,7 +244,10 @@ export async function buildNoteRasterImages(noteCommand, config) {
     ? noteCommand.widthDots
     : Math.min(noteCommand.widthDots, printWidth);
   const baseLineHeight = (config.textImageLineHeightDots ?? 30) + (config.textImageLineGapDots ?? 6);
-  const printableText = notePrintableText(noteCommand.text, { preserveStyles: true });
+  const printableText = notePrintableText(noteCommand.text, {
+    preserveStyles: true,
+    headingRuleColumns: Math.floor(printWidth / 12)
+  });
   const layoutState = createLayoutState();
   const wrappedLines = [];
   for (const rawLine of printableText.split(/\r?\n/)) {
@@ -293,7 +295,7 @@ export async function buildNoteRasterImages(noteCommand, config) {
 }
 
 function notePrintableText(value, options = {}) {
-  return formatDiscordMarkdownForPrint(value)
+  return formatDiscordMarkdownForPrint(value, { headingRuleColumns: options.headingRuleColumns })
     .replace(/\u0000HEADING\d+\u0000/g, '')
     .replace(/\u0000SMALL\u0000/g, '')
     .split(/\r?\n/)
@@ -349,7 +351,7 @@ async function collectJobUnsupportedCharacters(message, primaryText, primaryImag
 }
 
 export function unsupportedPrinterCharacters(text) {
-  const withoutInlineImages = String(text ?? '').replace(INLINE_IMAGE_MARKERS_RE, '');
+  const withoutInlineImages = String(text ?? '').replace(INLINE_IMAGE_MARKERS_RE, '').replace(SYMBOL_MARKERS_RE, '');
   return [...new Set(normalizePrinterTextDetailed(stripDiscordStyleMarkers(withoutInlineImages)).replacements
     .filter((item) => !isEquivalentPrinterReplacement(item))
     .map((item) => item.from))];
@@ -361,7 +363,7 @@ export function imageModeWarning(chars) {
 }
 
 export async function buildMemberJoinPrintJob(member, config, options = {}) {
-  const printer = new EscPosBuilder({ widthDots: config.printWidthDots });
+  const printer = new EscPosBuilder({ widthDots: config.printWidthDots, rotate180: config.printRotate180 });
   const warnings = [];
   const joinedAt = new Date();
   const headerMessage = {
@@ -435,9 +437,361 @@ function previewRowText(line) {
   if (!line.segments?.length) return [line.text];
   const left = line.segments.find((segment) => segment.align === 'left')?.text ?? '';
   const right = line.segments.find((segment) => segment.align === 'right')?.text ?? '';
-  const baseColumns = line.small ? 42 : 32;
+  const baseColumns = Math.floor((line.printWidthDots ?? 416) / (line.small ? 8 : 12));
   const columns = Math.max(1, Math.floor(baseColumns / Math.max(1, line.sizeX ?? 1)));
   return formatReceiptRow(left, right, columns);
+}
+
+// Preview lines are derived from the exact ESC/POS byte stream the
+// production print pipeline produces (see buildPreviewRows), so the
+// preview follows production behavior by construction and cannot drift
+// from it the way the former parallel preview implementation did.
+export function interpretPrintBytes(bytes, config = {}) {
+  const widthDots = config.printWidthDots ?? 384;
+  const data = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes ?? []);
+  const freshState = () => ({
+    align: 'left',
+    bold: false,
+    underline: false,
+    small: false,
+    sizeX: 1,
+    sizeY: 1,
+    lineSpacingDots: 30 // ESC/POS default line spacing
+  });
+  let state = freshState();
+  const lines = [];
+  let runs = [];
+  let run = null;
+  let pendingXDots = null;
+  let barcodeModuleWidth = 3;
+  let barcodeHeightDots = 96;
+  let barcodeHri = 'below';
+  let qrModuleSize = config.qrModuleSize ?? 6;
+  let pdf417ModuleWidth = 3;
+  let pdf417RowHeight = 8;
+  let pdf417ErrorCorrection = 3;
+  const storedSymbolData = new Map();
+
+  const flushRun = () => {
+    if (!run) return;
+    if (run.bytes.length > 0) {
+      // The printer's Japanese character set renders 0x5C as ¥, so the
+      // preview shows the same glyph the paper will show.
+      runs.push({ ...run, text: iconv.decode(Buffer.from(run.bytes), 'cp932').replaceAll('\\', '¥') });
+    }
+    run = null;
+  };
+  const startRun = () => {
+    if (run) return;
+    run = {
+      bytes: [],
+      bold: state.bold,
+      underline: state.underline,
+      small: state.small,
+      sizeX: state.sizeX,
+      sizeY: state.sizeY,
+      xDots: pendingXDots
+    };
+    pendingXDots = null;
+  };
+  // Column capacity of the TM-T70II from the printable width: Font A
+  // 12-dot half cells, Font B 8-dot half cells (416 dots -> 34 / 52).
+  const columnsFor = (s) => Math.max(1, Math.floor(Math.floor(widthDots / (s.small ? 8 : 12)) / Math.max(1, s.sizeX)));
+  const runColumns = (r) => displayColumns(r.text) * Math.max(1, r.sizeX);
+
+  const endLine = (always) => {
+    flushRun();
+    if (runs.length === 0) {
+      if (always) lines.push(previewLine('', state));
+      return;
+    }
+    const buildPart = (partRuns) => {
+      let text = '';
+      const charStyles = [];
+      let currentColumn = 0;
+      for (const r of partRuns) {
+        if (r.xDots != null) {
+          const columnDots = widthDots / columnsFor(r);
+          const startColumn = Math.round(r.xDots / columnDots);
+          const pad = Math.max(0, startColumn - currentColumn);
+          if (pad > 0) {
+            text += ' '.repeat(pad);
+            for (let p = 0; p < pad; p += 1) charStyles.push({ bold: false, underline: false });
+            currentColumn += pad;
+          }
+        }
+        text += r.text;
+        for (const _char of Array.from(r.text)) {
+          charStyles.push({ bold: r.bold, underline: r.underline });
+        }
+        currentColumn += runColumns(r);
+      }
+      return { text, charStyles };
+    };
+
+    const first = runs[0];
+    const lineState = {
+      align: state.align,
+      bold: false,
+      underline: false,
+      small: first.small,
+      sizeX: first.sizeX,
+      sizeY: first.sizeY,
+      lineSpacingDots: state.lineSpacingDots
+    };
+
+    // A run positioned at the right edge (receipt rows) is kept as a
+    // right-anchored segment so the image preview anchors it to the edge
+    // instead of overflowing the padded text area.
+    const lastRun = runs.at(-1);
+    if (lastRun?.xDots != null && runs.length > 1) {
+      const totalColumns = columnsFor(lastRun);
+      const startColumn = Math.round(lastRun.xDots / (widthDots / totalColumns));
+      if (startColumn + runColumns(lastRun) >= totalColumns) {
+        const left = buildPart(runs.slice(0, -1));
+        const right = buildPart([{ ...lastRun, xDots: null }]);
+        lines.push(previewLine('', lineState, {
+          segments: [
+            { text: left.text, align: 'left', bold: false, underline: false, charStyles: left.charStyles },
+            { text: right.text, align: 'right', bold: false, underline: false, charStyles: right.charStyles }
+          ]
+        }));
+        runs = [];
+        return;
+      }
+    }
+
+    const whole = buildPart(runs);
+    lines.push(previewLine(whole.text, lineState, { charStyles: whole.charStyles }));
+    runs = [];
+  };
+
+  let absorbNextLf = false;
+  const pushBlockLine = (label, block = null) => {
+    endLine(false);
+    lines.push(previewLine(label, { ...state, bold: false, underline: false }, block ? { block } : {}));
+    // Symbols and images end with their own feed in the byte stream; that
+    // feed is the block's line advance, not a blank document line.
+    absorbNextLf = true;
+  };
+
+  let i = 0;
+  while (i < data.length) {
+    const b = data[i];
+    if (b === 0x0a) {
+      if (absorbNextLf && runs.length === 0 && !run) {
+        absorbNextLf = false;
+        i += 1;
+        continue;
+      }
+      absorbNextLf = false;
+      endLine(true);
+      i += 1;
+      continue;
+    }
+    if (b === 0x1b) {
+      const cmd = data[i + 1];
+      if (cmd === 0x40) {
+        flushRun();
+        state = freshState();
+        i += 2;
+      } else if (cmd === 0x61) {
+        flushRun();
+        state.align = ['left', 'center', 'right'][data[i + 2]] ?? 'left';
+        i += 3;
+      } else if (cmd === 0x45) {
+        flushRun();
+        state.bold = data[i + 2] !== 0;
+        i += 3;
+      } else if (cmd === 0x2d) {
+        flushRun();
+        state.underline = data[i + 2] !== 0;
+        i += 3;
+      } else if (cmd === 0x4d) {
+        flushRun();
+        state.small = data[i + 2] === 1;
+        i += 3;
+      } else if (cmd === 0x21) {
+        // ESC !: print mode bitfield (see EscPosBuilder.printMode):
+        // Font B 0x01, bold 0x08, double-height 0x10, double-width
+        // 0x20, underline 0x80. The command sets all of them at once.
+        flushRun();
+        const n = data[i + 2] ?? 0;
+        state.small = (n & 0x01) !== 0;
+        state.bold = (n & 0x08) !== 0;
+        state.sizeY = (n & 0x10) !== 0 ? 2 : 1;
+        state.sizeX = (n & 0x20) !== 0 ? 2 : 1;
+        state.underline = (n & 0x80) !== 0;
+        i += 3;
+      } else if (cmd === 0x33) {
+        // ESC 3: set line spacing in dots. It takes effect at the next
+        // line feed, which is exactly when endLine snapshots the state.
+        state.lineSpacingDots = data[i + 2] ?? 30;
+        i += 3;
+      } else if (cmd === 0x32) {
+        // ESC 2: default line spacing (2-byte command).
+        state.lineSpacingDots = 30;
+        i += 2;
+      } else if (cmd === 0x24) {
+        flushRun();
+        pendingXDots = (data[i + 2] ?? 0) + (data[i + 3] ?? 0) * 256;
+        i += 4;
+      } else if (cmd === 0x44) {
+        let j = i + 2;
+        while (j < data.length && data[j] !== 0 && j - i <= 34) j += 1;
+        i = j + 1;
+      } else if (cmd === 0x69 || cmd === 0x6d) {
+        // ESC i (partial) / ESC m (partial3): a cut is not the end of
+        // the document. !cut cuts mid-document and printing continues
+        // with the following lines. Both commands are two bytes.
+        endLine(false);
+        i += 2;
+      } else if (cmd === 0x70) {
+        // ESC p: drawer pulse, five bytes.
+        i += 5;
+      } else if (cmd === 0x5c) {
+        // ESC \: relative print position, four bytes.
+        i += 4;
+      } else if (cmd === 0x28) {
+        // ESC (: length-prefixed function commands (e.g. the buzzer).
+        // Layout: ESC ( fn pL pH <pL + pH * 256 payload bytes>.
+        const payloadLength = (data[i + 3] ?? 0) + (data[i + 4] ?? 0) * 256;
+        i += 5 + payloadLength;
+      } else if (cmd === undefined) {
+        i += 1;
+      } else {
+        // ESC 3 / ESC R / ESC V / ESC { and any other 3-byte ESC command.
+        i += 3;
+      }
+      continue;
+    }
+    if (b === 0x1c) {
+      // FS & is 2 bytes; FS C / FS - are 3 bytes.
+      i += data[i + 1] === 0x26 ? 2 : 3;
+      continue;
+    }
+    if (b === 0x1d) {
+      const cmd = data[i + 1];
+      if (cmd === 0x21) {
+        flushRun();
+        const n = data[i + 2] ?? 0;
+        state.sizeX = (n >> 4) + 1;
+        state.sizeY = (n & 0x0f) + 1;
+        i += 3;
+      } else if (cmd === 0x48) {
+        barcodeHri = ['none', 'above', 'below', 'both'][data[i + 2] ?? 2] ?? 'below';
+        i += 3;
+      } else if (cmd === 0x77) {
+        barcodeModuleWidth = data[i + 2] ?? 3;
+        i += 3;
+      } else if (cmd === 0x68) {
+        barcodeHeightDots = data[i + 2] ?? 96;
+        i += 3;
+      } else if (cmd === 0x6b) {
+        const m = data[i + 2] ?? 0;
+        let symbolData;
+        if (m >= 65) {
+          const length = data[i + 3] ?? 0;
+          symbolData = Buffer.from(data.subarray(i + 4, i + 4 + length));
+          i += 4 + length;
+        } else {
+          let j = i + 3;
+          while (j < data.length && data[j] !== 0) j += 1;
+          symbolData = Buffer.from(data.subarray(i + 3, j));
+          i = j + 1;
+        }
+        pushBlockLine(formatSymbolPreviewLines([{ type: 'barcode' }])[0], {
+          kind: 'barcode',
+          escposType: m,
+          data: symbolData,
+          moduleWidthDots: barcodeModuleWidth,
+          heightDots: barcodeHeightDots,
+          hri: barcodeHri
+        });
+      } else if (cmd === 0x76 && data[i + 2] === 0x30) {
+        const mode = data[i + 3] ?? 0;
+        const widthBytes = (data[i + 4] ?? 0) + (data[i + 5] ?? 0) * 256;
+        const height = (data[i + 6] ?? 0) + (data[i + 7] ?? 0) * 256;
+        const imageData = Buffer.from(data.subarray(i + 8, i + 8 + widthBytes * height));
+        i += 8 + widthBytes * height;
+        pushBlockLine('[画像]', {
+          kind: 'image',
+          mode,
+          widthDots: widthBytes * 8,
+          heightDots: height,
+          data: imageData
+        });
+      } else if (cmd === 0x28) {
+        const payloadLength = (data[i + 3] ?? 0) + (data[i + 4] ?? 0) * 256;
+        const cn = data[i + 5];
+        const fn = data[i + 6];
+        const params = data.subarray(i + 7, i + 5 + payloadLength);
+        i += 5 + payloadLength;
+        if (cn === 0x31 && fn === 0x43) {
+          qrModuleSize = params[0] ?? qrModuleSize;
+        } else if (cn === 0x30 && fn === 0x43) {
+          pdf417ModuleWidth = params[0] ?? pdf417ModuleWidth;
+        } else if (cn === 0x30 && fn === 0x44) {
+          pdf417RowHeight = params[0] ?? pdf417RowHeight;
+        } else if (cn === 0x30 && fn === 0x45) {
+          pdf417ErrorCorrection = params[1] ?? pdf417ErrorCorrection;
+        } else if (fn === 0x50) {
+          storedSymbolData.set(cn, Buffer.from(params.subarray(1)));
+        } else if (fn === 0x51) {
+          if (cn === 0x31) {
+            pushBlockLine(formatSymbolPreviewLines([{ type: 'qr' }])[0], {
+              kind: 'qr',
+              data: storedSymbolData.get(cn) ?? Buffer.alloc(0),
+              moduleSize: qrModuleSize
+            });
+          } else if (cn === 0x30) {
+            pushBlockLine(formatSymbolPreviewLines([{ type: 'pdf417' }])[0], {
+              kind: 'pdf417',
+              data: storedSymbolData.get(cn) ?? Buffer.alloc(0),
+              moduleWidthDots: pdf417ModuleWidth,
+              rowHeightDots: pdf417RowHeight,
+              errorCorrection: pdf417ErrorCorrection
+            });
+          } else {
+            const type = cn === 0x32 ? 'maxicode'
+              : cn === 0x34 ? 'composite'
+              : 'barcode';
+            pushBlockLine(formatSymbolPreviewLines([{ type }])[0], { kind: 'symbol', label: type });
+          }
+        }
+      } else if (cmd === 0x56) {
+        // GS V: cut. Function A (m only) totals three bytes, function
+        // B (m = A-G / a-g, followed by n) totals four. A cut does not
+        // end the document.
+        endLine(false);
+        const m = data[i + 2] ?? 0;
+        i += (m >= 65 && m <= 71) || (m >= 97 && m <= 103) ? 4 : 3;
+      } else if (cmd === 0x50 || cmd === 0x57 || cmd === 0x4c || cmd === 0x5c) {
+        // GS P (motion units), GS W (print area width), GS L (left
+        // margin) and GS \ (vertical relative position) each carry two
+        // argument bytes: four bytes in total.
+        i += 4;
+      } else {
+        // GS B and any other 3-byte GS command.
+        i += 3;
+      }
+      continue;
+    }
+    if (b >= 0x20 || b === 0x09) {
+      startRun();
+      run.bytes.push(b);
+      i += 1;
+      continue;
+    }
+    i += 1;
+  }
+  endLine(false);
+
+  while (lines.length > 0 && lines.at(-1).text === '' && !lines.at(-1).segments) lines.pop();
+  // Downstream row formatting (previewRowText) needs the width the
+  // bytes were interpreted at, not a hard-coded fallback.
+  for (const line of lines) line.printWidthDots = widthDots;
+  return lines;
 }
 
 async function buildPreviewRows(message, config) {
@@ -449,36 +803,16 @@ async function buildPreviewRows(message, config) {
     return renderReceiptLinePreview(receiptLineDocument, config);
   }
 
-  const symbolExtraction = extractSymbolMessageCommands(content, config.messageCommandPrefix);
-  const contentMessage = symbolExtraction.commands.length > 0
-    ? { ...message, content: symbolExtraction.text }
-    : { ...message, content };
-  const { text, imageItems, urls } = await extractMessageContent(contentMessage, config);
-  const imageState = createInlineImageState();
-  const lines = renderTextPreview(text, {
-    prefix: config.messageCommandPrefix,
-    imageItems,
-    imageState
-  });
-
-  if (config.printUrlQr && urls.length > 0) {
-    for (const url of urls) lines.push(previewLine(`[QR: ${url}]`));
-  }
-
-  for (const item of remainingImageItems(imageItems, imageState)) {
-    if (item.label?.startsWith('[絵文字:')) {
-      lines.push(previewLine(item.label));
-    } else {
-      lines.push(previewLine(item.label ?? '[画像]'));
-    }
-  }
-
-  for (const sticker of valuesOf(message.stickers)) {
-    lines.push(previewLine('[スタンプ画像]'));
-  }
-
-  lines.push(...formatSymbolPreviewLines(symbolExtraction.commands).map((line) => previewLine(line)));
-
+  // Run the production print pipeline itself and interpret the bytes it
+  // produces. Rotation and the author header/avatar are presentation
+  // transforms of the physical printout, so they are disabled here; the
+  // document processing is identical to production.
+  const job = await buildPrintJob(
+    { ...message, content: previewContent },
+    { ...config, printRotate180: false, printAuthorAvatar: false },
+    { printHeader: false, omitCut: true }
+  );
+  const lines = interpretPrintBytes(job.bytes, config);
   return lines.length > 0 ? lines : [previewLine('[印刷できる本文がありません]')];
 }
 
@@ -491,6 +825,15 @@ export async function buildPreviewImage(message, config) {
   }
 
   const lines = await buildPreviewRows(message, config);
+  try {
+    // Dot-accurate preview: 1 pixel = 1 print dot.
+    return await renderDotPreviewPng(lines, config);
+  } catch {
+    return buildSvgPreviewImage(lines, config);
+  }
+}
+
+function buildSvgPreviewImage(lines, config) {
   const padding = 16;
   const baseLineHeight = 24;
   const width = config.printWidthDots ?? 384;
@@ -529,18 +872,42 @@ export async function buildPreviewImage(message, config) {
 }
 
 async function printTextBlock(printer, text, warnings, options = {}) {
-  const printableText = formatDiscordMarkdownForPrint(text);
+  const printableText = formatDiscordMarkdownForPrint(text, {
+    headingRuleColumns: Math.floor((printer.widthDots ?? 384) / 12)
+  });
   if (!printableText.trim()) return;
 
   const rasterBatch = { images: [], artifacts: options.textPrintImages ?? [] };
   const blockOptions = { ...options, rasterBatch };
-  const layoutState = createLayoutState();
+  const layoutState = createLayoutState(options.config ?? {});
+  let previousLineWasSymbol = false;
   const rawLines = printableText.trim().split(/\r?\n/);
   for (const rawLine of rawLines) {
-    if (INLINE_IMAGE_MARKER_RE.test(rawLine) || isInlineImageCommandLine(rawLine, options.prefix)) {
+    // Lines inside a >>> quote carry a '> ' prefix added by the markdown
+    // formatter; position markers must still be recognized there, or the
+    // raw marker leaks into the text and the symbol is never printed.
+    const markerLine = rawLine.replace(/^> /, '');
+    const symbolMatch = markerLine.trim().match(SYMBOL_MARKER_RE);
+    if (symbolMatch) {
+      await flushRasterBatch(printer, rasterBatch, options.config);
+      const symbolCommand = options.symbolCommands?.[Number.parseInt(symbolMatch[1], 10)];
+      if (symbolCommand) {
+        // appendSymbolItems used to add a separating feed between
+        // consecutive symbols; keep that spacing when printing in
+        // place. The separator belongs only between two symbol lines
+        // that are actually adjacent: any other line in between (text,
+        // images, commands) already separates them on the paper.
+        if (previousLineWasSymbol) printer.feed(1);
+        previousLineWasSymbol = true;
+        await appendSymbolItems(printer, [symbolCommand], options.config ?? {});
+      }
+      continue;
+    }
+    previousLineWasSymbol = false;
+    if (INLINE_IMAGE_MARKER_RE.test(markerLine) || isInlineImageCommandLine(rawLine, options.prefix)) {
       await flushRasterBatch(printer, rasterBatch, options.config);
     }
-    const inlineImageResult = await applyInlineImageMarker(printer, rawLine, warnings, {
+    const inlineImageResult = await applyInlineImageMarker(printer, markerLine, warnings, {
       ...blockOptions,
       layoutState
     });
@@ -589,7 +956,12 @@ async function printTextBlock(printer, text, warnings, options = {}) {
       textToPrint = matchSmall[1];
     }
 
-    const maxCols = isSmall ? 42 : Math.floor(32 / size);
+    const baseCols = Math.floor((printer.widthDots ?? 416) / (isSmall ? 8 : 12));
+    // The wrap width must reflect the !size multiplier too: a line the bot
+    // leaves unwrapped is wrapped by the printer hardware instead, and a
+    // hardware-wrapped continuation inside one segment reads in reverse
+    // order under rotate180.
+    const maxCols = Math.floor(baseCols / (size * Math.max(1, layoutState.sizeX ?? 1)));
 
     if (size > 1) {
       printer.size(size, size);
@@ -633,68 +1005,6 @@ function controlCommandRequiresRasterFlush(line) {
   ]).has(normalizeCommandName(match[1]));
 }
 
-function renderTextPreview(text, options = {}) {
-  const printableText = formatDiscordMarkdownForPrint(text);
-  if (!printableText.trim()) return [];
-
-  const layoutState = createLayoutState();
-  const lines = [];
-
-  for (const rawLine of printableText.trim().split(/\r?\n/)) {
-    const previewOptions = { ...options, layoutState };
-    const inlineImageResult = applyPreviewInlineImageMarker(lines, rawLine, previewOptions);
-    if (inlineImageResult.applied) continue;
-
-    const imageResult = applyPreviewInlineImageCommand(lines, rawLine, previewOptions);
-    if (imageResult.applied) continue;
-    if (imageResult.error) {
-      lines.push(previewLine(`[画像コマンドエラー: ${imageResult.error}]`, layoutState));
-      continue;
-    }
-
-    const receiptResult = applyPreviewReceiptCommand(lines, rawLine, layoutState);
-    if (receiptResult.applied) continue;
-    if (receiptResult.error) {
-      lines.push(previewLine(`[レシートコマンドエラー: ${receiptResult.error}]`, layoutState));
-      continue;
-    }
-
-    const controlResult = applyPreviewControlCommand(rawLine, layoutState);
-    if (controlResult.applied) continue;
-    if (controlResult.error) {
-      lines.push(previewLine(`[ESC/POSコマンドエラー: ${controlResult.error}]`, layoutState));
-      continue;
-    }
-
-    let size = 1;
-    let isSmall = false;
-    let textToPrint = rawLine;
-
-    const matchHeading = rawLine.match(/^\u0000HEADING(\d+)\u0000(.*)$/);
-    const matchSmall = rawLine.match(/^\u0000SMALL\u0000(.*)$/);
-
-    if (matchHeading) {
-      const level = parseInt(matchHeading[1], 10);
-      size = level === 1 ? 4 : 2;
-      textToPrint = matchHeading[2];
-    } else if (matchSmall) {
-      isSmall = true;
-      textToPrint = matchSmall[1];
-    }
-
-    const maxCols = isSmall ? 42 : Math.floor(32 / size);
-    for (const line of wrapText(previewPrintableText(textToPrint), maxCols)) {
-      lines.push(previewLine(line, layoutState, {
-        sizeX: Math.max(1, (layoutState.sizeX ?? 1) * size),
-        sizeY: Math.max(1, (layoutState.sizeY ?? 1) * size),
-        small: layoutState.small || isSmall
-      }));
-    }
-  }
-
-  return lines;
-}
-
 function applyEscPosTextCommand(printer, line, layoutState = createLayoutState(), config = {}) {
   const trimmed = line.trim();
   const match = trimmed.match(/^!(?:escpos\s+)?([a-zA-Z][a-zA-Z0-9_-]*)(?:\s+(.*))?$/);
@@ -724,13 +1034,15 @@ function applyEscPosTextCommand(printer, line, layoutState = createLayoutState()
         printer.align(layoutState.align);
         return { applied: true };
       case 'bold':
-        printer.bold(parseOnOff(args[0], true));
+        layoutState.bold = parseOnOff(args[0], true);
+        printer.bold(layoutState.bold);
         return { applied: true };
       case 'doublestrike':
       case 'double_strike':
         printer.doubleStrike(parseOnOff(args[0], true));
         return { applied: true };
       case 'underline':
+        layoutState.underline = args[0] === '2' || normalizeCommandName(args[0]) === 'thick' ? true : parseOnOff(args[0], true);
         printer.underline(args[0] === '2' || normalizeCommandName(args[0]) === 'thick' ? 2 : parseOnOff(args[0], true));
         return { applied: true };
       case 'invert':
@@ -768,18 +1080,25 @@ function applyEscPosTextCommand(printer, line, layoutState = createLayoutState()
       case 'size':
         requireArgs(command, args, 2);
         layoutState.sizeX = clampMultiplier(args[0]);
-        printer.size(layoutState.sizeX, clampMultiplier(args[1]));
+        layoutState.sizeY = clampMultiplier(args[1]);
+        printer.size(layoutState.sizeX, layoutState.sizeY);
         return { applied: true };
       case 'normal':
         layoutState.align = 'left';
+        layoutState.bold = false;
+        layoutState.underline = false;
         layoutState.small = false;
         layoutState.sizeX = 1;
+        layoutState.sizeY = 1;
         printer.bold(false).underline(false).invert(false).rotate90(false).upsideDown(false).smallText(false).size(1, 1).align('left');
         return { applied: true };
       case 'reset':
         layoutState.align = 'left';
+        layoutState.bold = false;
+        layoutState.underline = false;
         layoutState.small = false;
         layoutState.sizeX = 1;
+        layoutState.sizeY = 1;
         printer.initialize();
         return { applied: true };
       case 'linespacing':
@@ -973,7 +1292,7 @@ function normalizeCommandName(value) {
     .replace(/[-\s]+/g, '_');
 }
 
-function createLayoutState() {
+function createLayoutState(config = {}) {
   return {
     align: 'left',
     bold: false,
@@ -981,6 +1300,7 @@ function createLayoutState() {
     small: false,
     sizeX: 1,
     sizeY: 1,
+    printWidthDots: config.printWidthDots ?? 384,
   };
 }
 
@@ -993,8 +1313,10 @@ function previewLine(text, layoutState = createLayoutState(), overrides = {}) {
     small: overrides.small ?? layoutState.small ?? false,
     sizeX: overrides.sizeX ?? layoutState.sizeX ?? 1,
     sizeY: overrides.sizeY ?? layoutState.sizeY ?? 1,
+    lineSpacingDots: overrides.lineSpacingDots ?? layoutState.lineSpacingDots,
     segments: overrides.segments,
     charStyles: overrides.charStyles,
+    block: overrides.block,
   };
 }
 
@@ -1061,7 +1383,7 @@ function previewTextAdvance(text, line, sizeX) {
 }
 
 function previewCharAdvance(char, line) {
-  const halfWidth = line.small ? ((line.printWidthDots ?? 384) / 42) : 12;
+  const halfWidth = line.small ? 8 : 12;
   return charWidth(char) === 2 ? halfWidth * 2 : halfWidth;
 }
 
@@ -1124,7 +1446,7 @@ async function printReceiptRowCommand(printer, body, warnings, layoutState, opti
 
   if (!right || rightColumns >= columns - 1) {
     for (const outputLine of formatReceiptRow(left, right, columns)) {
-      printStyledTextLine(printer, outputLine, warnings);
+      printStyledTextLine(printer, outputLine, warnings, layoutState);
     }
     return;
   }
@@ -1132,35 +1454,14 @@ async function printReceiptRowCommand(printer, body, warnings, layoutState, opti
   const leftColumns = Math.max(1, columns - rightColumns - 1);
   const leftLines = wrapText(left, leftColumns);
   for (let index = 0; index < leftLines.length - 1; index += 1) {
-    printStyledTextLine(printer, leftLines[index], warnings);
+    printStyledTextLine(printer, leftLines[index], warnings, layoutState);
   }
 
   const lastLeft = leftLines.at(-1) ?? '';
-  printStyledTextInline(printer, lastLeft, warnings);
+  printStyledTextInline(printer, lastLeft, warnings, layoutState);
   printer.absolutePosition(rowRightStartDots(right, layoutState, printer.widthDots));
-  printStyledTextInline(printer, right, warnings);
+  printStyledTextInline(printer, right, warnings, layoutState);
   printer.feed(1);
-}
-
-function applyPreviewReceiptCommand(lines, line, layoutState) {
-  try {
-    const command = parseReceiptLayoutCommand(line);
-    if (!command) return { applied: false };
-
-    if (command.name === 'row') {
-      for (const outputLine of renderPreviewReceiptRow(command.body, layoutState)) {
-        lines.push(outputLine);
-      }
-      return { applied: true };
-    }
-
-    for (const outputLine of renderReceiptLayoutCommand(command, layoutState)) {
-      lines.push(previewLine(previewPrintableText(outputLine), layoutState));
-    }
-    return { applied: true };
-  } catch (error) {
-    return { applied: false, error: error.message };
-  }
 }
 
 function parseReceiptLayoutCommand(line) {
@@ -1220,7 +1521,7 @@ export function formatReceiptRow(left, right, columns) {
   return [...leftLines, `${lastLeft}${' '.repeat(spaces)}${right}`];
 }
 
-function renderPreviewReceiptRow(body, layoutState) {
+export function renderPreviewReceiptRow(body, layoutState) {
   const separator = body.indexOf('|');
   if (separator < 0) throw new Error('row needs "|" separator');
 
@@ -1234,15 +1535,18 @@ function renderPreviewReceiptRow(body, layoutState) {
 
   const leftColumns = Math.max(1, columns - rightWidth - 1);
   const leftLines = wrapText(left, leftColumns);
-  const rows = leftLines.slice(0, -1).map((line) => previewLine(previewPrintableText(line), layoutState));
+  const rows = leftLines.slice(0, -1).map((line) => previewLine(previewPrintableText(line), layoutState, {
+    bold: layoutState.bold || hasWholeBoldMarker(line),
+    underline: layoutState.underline || hasWholeUnderlineMarker(line)
+  }));
   const lastLeft = leftLines.at(-1) ?? '';
   rows.push(previewLine('', layoutState, {
     segments: [
       {
         text: previewPrintableText(lastLeft),
         align: 'left',
-        bold: layoutState.bold,
-        underline: layoutState.underline
+        bold: layoutState.bold || hasWholeBoldMarker(lastLeft),
+        underline: layoutState.underline || hasWholeUnderlineMarker(lastLeft)
       },
       {
         text: previewPrintableText(right),
@@ -1256,7 +1560,10 @@ function renderPreviewReceiptRow(body, layoutState) {
 }
 
 function currentLayoutColumns(layoutState) {
-  const baseColumns = layoutState.small ? 42 : 32;
+  // TM-T70II column capacity from the configured printable width:
+  // Font A half cells are 12 dots, Font B half cells are 8 dots
+  // (416 dots -> 34 / 52 columns, 384 dots -> 32 / 48 columns).
+  const baseColumns = Math.floor((layoutState.printWidthDots ?? 384) / (layoutState.small ? 8 : 12));
   return Math.max(1, Math.floor(baseColumns / Math.max(1, layoutState.sizeX)));
 }
 
@@ -1402,20 +1709,38 @@ function printTextLine(printer, line, warnings) {
   printer.line(line);
 }
 
-function printStyledTextLine(printer, line, warnings) {
-  printStyledTextInline(printer, line, warnings);
+function printStyledTextLine(printer, line, warnings, baseStyle = {}) {
+  // A feed advances by the ESC 3 line spacing (fixed at 24 dots), so a
+  // double-height line printed with the default spacing overlaps the next
+  // line. Widen the spacing for the tall line and restore it afterwards.
+  const sizeY = Math.max(1, baseStyle.sizeY ?? 1);
+  if (sizeY > 1) printer.lineSpacing(24 * sizeY);
+  printStyledTextInline(printer, line, warnings, baseStyle);
   printer.feed(1);
+  if (sizeY > 1) printer.lineSpacing(24);
 }
 
-function printStyledTextInline(printer, line, warnings) {
+function printStyledTextInline(printer, line, warnings, baseStyle = {}) {
+  const base = { bold: Boolean(baseStyle.bold), underline: Boolean(baseStyle.underline) };
+  const current = { ...base };
   const tokens = parseDiscordStyleTokens(line);
   for (const token of tokens) {
-    if (token.bold) printer.bold(true);
-    if (token.underline) printer.underline(true);
+    const desired = {
+      bold: base.bold || token.bold,
+      underline: base.underline || token.underline
+    };
+    if (desired.bold !== current.bold) {
+      printer.bold(desired.bold);
+      current.bold = desired.bold;
+    }
+    if (desired.underline !== current.underline) {
+      printer.underline(desired.underline);
+      current.underline = desired.underline;
+    }
     printTextInline(printer, token.text, warnings);
-    if (token.underline) printer.underline(false);
-    if (token.bold) printer.bold(false);
   }
+  if (current.bold !== base.bold) printer.bold(base.bold);
+  if (current.underline !== base.underline) printer.underline(base.underline);
 }
 
 function printTextInline(printer, text, warnings) {
@@ -1469,34 +1794,6 @@ async function applyInlineImageCommand(printer, line, warnings, options) {
       : undefined,
     printLabel: !command.noText
   });
-  options.imageState?.printedAttachmentIndexes.add(command.index);
-  return { applied: true };
-}
-
-function applyPreviewInlineImageMarker(lines, line, options) {
-  const match = String(line).match(INLINE_IMAGE_MARKER_RE);
-  if (!match) return { applied: false };
-
-  const [, key, label] = match;
-  const item = findInlineImageItem(options.imageItems, key);
-  lines.push(previewLine(item?.previewLabel ?? `[絵文字画像: ${label || 'emoji'}]`, options.layoutState));
-  options.imageState?.printedInlineImageKeys.add(key);
-  return { applied: true };
-}
-
-function applyPreviewInlineImageCommand(lines, line, options) {
-  const command = parseInlineImageCommandSafe(line, options.prefix);
-  if (command?.error) return { applied: false, error: command.error };
-  if (!command) return { applied: false };
-
-  const item = findAttachmentImageItem(options.imageItems, command.index);
-  if (!item) {
-    return { applied: false, error: `添付画像${command.index}がありません` };
-  }
-
-  const sizeText = command.widthPercent ? ` ${command.widthPercent}%` : '';
-  const label = command.noText ? `[画像${command.index}: ラベルなし]` : (item.label ?? `[画像${command.index}]`);
-  lines.push(previewLine(`${label}${sizeText}`, options.layoutState));
   options.imageState?.printedAttachmentIndexes.add(command.index);
   return { applied: true };
 }
@@ -1587,7 +1884,7 @@ export function parseDiscordStyleTokens(line) {
 
 async function printStyledTextLineWithFallback(printer, line, warnings, options = {}) {
   if (!shouldRenderTextAsImage(line, options.config)) {
-    printStyledTextLine(printer, line, warnings);
+    printStyledTextLine(printer, line, warnings, options.layoutState ?? {});
     return;
   }
 
@@ -1729,7 +2026,9 @@ function hasClosingStyleMarker(line, marker, startIndex) {
 
 async function printImageItems(printer, imageItems, config, warnings, options = {}) {
   const maxWidth = Math.min(config.printWidthDots, options.maxWidthDots ?? config.printWidthDots);
-  const printLabel = options.printLabel ?? true;
+  // ラベル（[画像N: ファイル名]）は自動印刷では出さない。!img コマンドが
+  // 明示的に printLabel: true を渡した場合だけ印刷する（!img-notext で抑止）。
+  const printLabel = options.printLabel ?? false;
   for (const item of imageItems) {
     try {
       if (printLabel && item.label) {
@@ -1745,6 +2044,7 @@ async function printImageItems(printer, imageItems, config, warnings, options = 
       await printer.image(bytes, {
         maxWidth,
         dither: config.imageDitherMode,
+        enlarge: true,
       });
     } catch (error) {
       printTextLine(printer, `[画像取得失敗: ${item.label || item.url}]`, warnings);
@@ -1766,6 +2066,7 @@ async function printStickers(printer, message, config, warnings, textPrintImages
       await printer.image(bytes, {
         maxWidth: config.printWidthDots,
         dither: config.imageDitherMode,
+        enlarge: true,
       });
     } catch (error) {
       printTextLine(printer, `[スタンプ取得失敗: ${sticker.name}]`, warnings);
@@ -2222,7 +2523,11 @@ function inlineImageMarker(key, label) {
   return `\u0000INLINEIMAGE:${key}:${label}\u0000`;
 }
 
-function formatDiscordMarkdownForPrint(text) {
+function formatDiscordMarkdownForPrint(text, options = {}) {
+  // The ### heading underline is capped at the Font A column capacity
+  // of the configured print width (416 dots -> 34, 384 dots -> 32), so
+  // it never wraps on narrower configurations.
+  const headingRuleColumns = options.headingRuleColumns ?? 34;
   const codeBlocks = [];
   let formatted = text.replace(/```([a-zA-Z0-9_-]+)?\n?([\s\S]*?)```/g, (_match, language, code) => {
     const index = codeBlocks.length;
@@ -2275,12 +2580,15 @@ function formatDiscordMarkdownForPrint(text) {
     if (heading3) {
       const title = heading3[1].trim();
       result.push(`### ${title}`);
-      result.push('-'.repeat(Math.min(displayColumns(title), 32)));
+      result.push('-'.repeat(Math.min(displayColumns(title), headingRuleColumns)));
       continue;
     }
 
     const subtext = line.match(/^-#\s+(.+)$/);
     if (subtext) {
+      // Subtext (-#) lines print small (Font B), scoped to those lines only.
+      // The rotate180 builder keeps modal state inside each segment, so the
+      // small setting no longer leaks to other lines (PR #18, 2026-11-06).
       result.push(`\u0000SMALL\u0000${subtext[1]}`);
       continue;
     }

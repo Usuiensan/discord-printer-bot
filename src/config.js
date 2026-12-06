@@ -29,9 +29,27 @@ function intEnv(name, fallback) {
   return value;
 }
 
+function nonNegativeIntEnv(name, fallback) {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const value = Number.parseInt(raw, 10);
+  if (!Number.isFinite(value) || value < 0) {
+    throw new Error(`${name} must be a non-negative integer.`);
+  }
+  return value;
+}
+
 function optionalEnv(name, fallback) {
   const value = process.env[name]?.trim();
   return value || fallback;
+}
+
+function portEnv(name, fallback) {
+  const value = intEnv(name, fallback);
+  if (value > 65535) {
+    throw new Error(`${name} must be between 1 and 65535.`);
+  }
+  return value;
 }
 
 function enumEnv(name, fallback, allowed) {
@@ -67,8 +85,16 @@ const urlQrMode = process.env.URL_QR_MODE?.trim()
   : (boolEnv('PRINT_URL_QR', false) ? 'auto' : 'manual');
 
 const printerBackend = process.env.PRINTER_BACKEND?.trim()
-  ? enumEnv('PRINTER_BACKEND', 'windows', ['windows', 'bridge', 'linux-usb'])
+  ? enumEnv('PRINTER_BACKEND', 'windows', ['windows', 'bridge', 'linux-usb', 'network', 'epos'])
   : (optionalEnv('PRINT_BRIDGE_URL', '') ? 'bridge' : 'windows');
+const networkPrinterHost = optionalEnv('NETWORK_PRINTER_HOST', '');
+const eposPrinterHost = optionalEnv('EPOS_PRINTER_HOST', networkPrinterHost);
+if (printerBackend === 'network' && !networkPrinterHost) {
+  throw new Error('Missing required environment variable: NETWORK_PRINTER_HOST');
+}
+if (printerBackend === 'epos' && !eposPrinterHost) {
+  throw new Error('Missing required environment variable: EPOS_PRINTER_HOST or NETWORK_PRINTER_HOST');
+}
 const discordChannelIds = discordChannelIdsEnv();
 
 export const config = {
@@ -77,13 +103,31 @@ export const config = {
   channelId: discordChannelIds[0],
   channelIds: discordChannelIds,
   printerMonitorChannelId: optionalEnv('PRINTER_MONITOR_CHANNEL_ID', discordChannelIds[0]),
-  printerName: printerBackend === 'linux-usb' ? optionalEnv('PRINTER_NAME', '') : requireEnv('PRINTER_NAME'),
+  printerName: ['linux-usb', 'network', 'epos'].includes(printerBackend)
+    ? optionalEnv('PRINTER_NAME', '')
+    : requireEnv('PRINTER_NAME'),
   printerBackend,
   printBridgeUrl: optionalEnv('PRINT_BRIDGE_URL', ''),
   printBridgeToken: optionalEnv('PRINT_BRIDGE_TOKEN', ''),
+  printBridgeStatusTimeoutMs: intEnv('PRINT_BRIDGE_STATUS_TIMEOUT_MS', 5000),
+  printServerEnabled: boolEnv('PRINT_SERVER_ENABLED', false),
+  printServerHost: optionalEnv('PRINT_SERVER_HOST', '127.0.0.1'),
+  printServerPort: intEnv('PRINT_SERVER_PORT', 8787),
+  printServerToken: optionalEnv('PRINT_SERVER_TOKEN', ''),
   linuxPrinterDevice: optionalEnv('LINUX_PRINTER_DEVICE', '/dev/usb/lp0'),
   linuxStatusEnabled: boolEnv('LINUX_STATUS_ENABLED', true),
   linuxStatusTimeoutMs: intEnv('LINUX_STATUS_TIMEOUT_MS', 1000),
+  networkPrinterHost,
+  networkPrinterPort: portEnv('NETWORK_PRINTER_PORT', 9100),
+  networkPrinterTimeoutMs: intEnv('NETWORK_PRINTER_TIMEOUT_MS', 5000),
+  networkStatusEnabled: boolEnv('NETWORK_STATUS_ENABLED', true),
+  networkStatusTimeoutMs: intEnv('NETWORK_STATUS_TIMEOUT_MS', 1000),
+  eposPrinterHost,
+  eposHttpPort: portEnv('EPOS_HTTP_PORT', 80),
+  eposDeviceId: optionalEnv('EPOS_DEVICE_ID', 'local_printer'),
+  eposTimeoutMs: intEnv('EPOS_TIMEOUT_MS', 10000),
+  eposHttpTimeoutMs: intEnv('EPOS_HTTP_TIMEOUT_MS', 15000),
+  eposStatusEnabled: boolEnv('EPOS_STATUS_ENABLED', true),
   printRetryAttempts: intEnv('PRINT_RETRY_ATTEMPTS', 8),
   printRetryDelayMs: intEnv('PRINT_RETRY_DELAY_MS', 1500),
   printerMonitorEnabled: boolEnv('PRINTER_MONITOR_ENABLED', true),
@@ -96,9 +140,13 @@ export const config = {
   oposClaimTimeoutMs: intEnv('OPOS_CLAIM_TIMEOUT_MS', 1000),
   printWidthDots: intEnv('PRINT_WIDTH_DOTS', 384),
   cutAfterPrint: boolEnv('CUT_AFTER_PRINT', true),
+  printRotate180: boolEnv('PRINT_ROTATE_180', false),
   cutMode: optionalEnv('CUT_MODE', boolEnv('CUT_AFTER_PRINT', true) ? 'partial' : 'none'),
   printHeader: boolEnv('PRINT_HEADER', true),
   mergeSameUserWindowMs: intEnv('MERGE_SAME_USER_WINDOW_MS', 3000),
+  printMergeQuietMs: nonNegativeIntEnv('PRINT_MERGE_QUIET_MS', 5000),
+  printMergeMaxMs: intEnv('PRINT_MERGE_MAX_MS', 30000),
+  printMergeMaxMessages: intEnv('PRINT_MERGE_MAX_MESSAGES', 10),
   printAuthorAvatar: boolEnv('PRINT_AUTHOR_AVATAR', true),
   authorAvatarWidthDots: intEnv('AUTHOR_AVATAR_WIDTH_DOTS', 96),
   printFontPath: optionalEnv('PRINT_FONT_PATH', ''),
@@ -142,5 +190,13 @@ export const config = {
   ollamaUrl: optionalEnv('OLLAMA_URL', 'http://127.0.0.1:11434'),
   ollamaModel: optionalEnv('OLLAMA_MODEL', 'qwen3:8b'),
   ollamaThink: boolEnv('OLLAMA_THINK', true),
-  ollamaKeepAlive: optionalEnv('OLLAMA_KEEP_ALIVE', '10m')
+  ollamaKeepAlive: optionalEnv('OLLAMA_KEEP_ALIVE', '10m'),
+  janLookupChannelIds: listEnv('JAN_LOOKUP_CHANNEL_IDS'),
+  yahooAppId: optionalEnv('YAHOO_APP_ID', ''),
+  rakutenAppId: optionalEnv('RAKUTEN_APP_ID', ''),
+  braveSearchApiKey: optionalEnv('BRAVE_SEARCH_API_KEY', ''),
+  geminiApiKey: optionalEnv('GEMINI_API_KEY', ''),
+  geminiModel: optionalEnv('GEMINI_MODEL', 'gemini-3.5-flash-lite'),
+  upcItemDbEnabled: boolEnv('UPCITEMDB_ENABLED', true),
+  janCachePath: optionalEnv('JAN_CACHE_PATH', 'data/jan-cache.json')
 };

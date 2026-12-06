@@ -42,7 +42,7 @@ test('template directives suppress the header, set copy count, and are not print
   assert.equal(first.bytes.includes(iconv.encode('!copies', 'cp932')), false);
 });
 
-test('stickers print as images at their natural width or the full paper width', async (t) => {
+test('stickers print as images enlarged to the full paper width', async (t) => {
   const images = new Map();
   for (const width of [96, 500]) {
     images.set(width, await sharp({
@@ -62,7 +62,7 @@ test('stickers print as images at their natural width or the full paper width', 
     stickers: [{ name: 'hogehoge', url: `http://127.0.0.1:${server.address().port}/small.png` }]
   };
   const naturalJob = await buildPrintJob(stickerMessage, config, { printHeader: false });
-  assert.equal(rasterWidth(naturalJob.bytes), 96);
+  assert.equal(rasterWidth(naturalJob.bytes), 384);
   assert.equal(naturalJob.bytes.includes(iconv.encode('[スタンプ: hogehoge]', 'cp932')), false);
   assert.equal((await buildPreviewText(stickerMessage, config)).includes('[スタンプ: hogehoge]'), false);
 
@@ -116,6 +116,33 @@ test('the same increment token is substituted consistently in text, barcodes, an
 
   assert.equal(second.bytes.includes(iconv.encode('26-1129-0002', 'cp932')), true);
   assert.match(preview, /26-1129-0001/);
+});
+
+test('symbol commands print at the position they appear in the document', async () => {
+  const content = [
+    '!noheader',
+    '前の行',
+    '!print-code code128 310302215270',
+    '310-3022-15270',
+    '後の行'
+  ].join('\n');
+  const job = await buildPrintJob(message(content), config, { printHeader: false });
+  const barcodeAt = job.bytes.indexOf(Buffer.from([0x1d, 0x6b, 0x49]));
+  const beforeAt = job.bytes.indexOf(iconv.encode('前の行', 'cp932'));
+  const numberAt = job.bytes.indexOf(iconv.encode('310-3022-15270', 'cp932'));
+  const afterAt = job.bytes.indexOf(iconv.encode('後の行', 'cp932'));
+  assert.notEqual(barcodeAt, -1);
+  assert.ok(beforeAt < barcodeAt, 'barcode must come after the preceding line');
+  assert.ok(barcodeAt < numberAt, 'barcode must come before the following line');
+  assert.ok(numberAt < afterAt);
+
+  const preview = await buildPreviewText(message(`!preview\n${content}`), config);
+  const previewLines = preview.split('\n');
+  const previewBarcodeAt = previewLines.findIndex((line) => line.includes('[バーコード]'));
+  const previewBeforeAt = previewLines.findIndex((line) => line.includes('前の行'));
+  const previewNumberAt = previewLines.findIndex((line) => line.includes('310-3022-15270'));
+  assert.ok(previewBeforeAt < previewBarcodeAt, 'preview barcode must come after the preceding line');
+  assert.ok(previewBarcodeAt < previewNumberAt, 'preview barcode must come before the following line');
 });
 
 test('QR URL ending in a query assignment consumes following lines as QR data', () => {
