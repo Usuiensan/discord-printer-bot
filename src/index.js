@@ -1154,11 +1154,6 @@ async function resolveJanMakerInfo(jan, result, cache) {
 async function handleJanPrintButton(interaction) {
   const jan = interaction.customId.slice('jan:print:'.length);
   const flags = MessageFlags.Ephemeral | MessageFlags.SuppressNotifications;
-  const reference = await interaction.message.fetchReference().catch(() => null);
-  if (reference && reference.author.id !== interaction.user.id) {
-    await interaction.reply({ content: 'このボタンは投稿者だけが操作できます。', flags });
-    return;
-  }
   // NOTE: deferred replies drop the SuppressNotifications flag
   // (see test/silent-messages.test.js), so ack first, then edit the reply.
   await interaction.reply({ content: '印刷しています…', flags });
