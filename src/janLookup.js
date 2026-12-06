@@ -23,6 +23,10 @@ const raw = String(text ?? '').replace(/[０-９]/g, (ch) => String.fromCharCode
 // and (10) lot. Only the GTIN is used for lookup.
 const aiMatch = raw.match(/\(01\)\s*(\d{14})/);
 if (aiMatch) return aiMatch[1];
+// Scanner output without parentheses: AI 01 followed by GTIN-14,
+// optionally followed by more AIs (17 expiry, 10 lot, ...).
+const scannerMatch = raw.replace(/[\s\-‐ー]/g, '').match(/^01(\d{14})/);
+if (scannerMatch && isValidJanCheckDigit(scannerMatch[1])) return scannerMatch[1];
 const digits = raw.replace(/[\s\-‐ー]/g, '');
 if (!/^\d+$/.test(digits)) return null;
 if (digits.length!== 8 && digits.length!== 12 && digits.length!== 13 && digits.length!== 14 && digits.length!== 18 && digits.length!== 20 && digits.length!== 24) return null;
@@ -580,6 +584,10 @@ for (const prefix of storePrefixes) {
 if (name.startsWith(prefix)) name = name.slice(prefix.length).trim();
 }
 if (!name || name.length < 3) continue;
+// Japanese JAN (45/49): a title in another language with diacritics
+// (e.g. a Hungarian shop's machine-translated listing) is not a usable
+// product name. ASCII-only English names stay allowed.
+if ((jan.startsWith('45') || jan.startsWith('49')) && !/[ぁ-んァ-ヶ一-龥]/.test(name) && /[À-ÖØ-öø-ÿĀ-ž]/.test(name)) continue;
 let brand = '';
 for (const part of titleParts.slice(1)) {
 const company = part.replace(/^(商品情報|製品情報)\s*[-–—]\s*/, '').trim();
