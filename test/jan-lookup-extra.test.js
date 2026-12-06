@@ -138,3 +138,12 @@ test('24-digit discount code decodes date and embedded in-store price', () => {
     discountTypeCode: '3896715'
   });
 });
+
+test('8-digit GTIN starting with 0 or 2 is an RCN', () => {
+  for (const code of ['01234565', '21234563']) {
+    const cls = classifyJanCode(code);
+    assert.equal(cls.kind, 'RCN（制限流通番号・インストアコード）');
+    assert.match(cls.detail, /Restricted Circulation Number/);
+  }
+  assert.equal(classifyJanCode('49012345').kind, '通常のJAN（8桁）');
+});

@@ -218,6 +218,7 @@ return { kind: 'UPC-A（海外商品）', detail: '北米の商品コード（UP
 if (code.length === 8) {
 const n2 = Number(code.slice(0, 2));
 if (n2 === 45 || n2 === 49) return { kind: '通常のJAN（8桁）', detail: '主に小型商品に付ける短い商品コードです。' };
+if (code[0] === '0' || code[0] === '2') return { kind: 'RCN（制限流通番号・インストアコード）', detail: '0または2で始まる8桁GTINはRCN（Restricted Circulation Number）で、採番した会社の管理下で内部流通専用に使う番号です。2〜7桁目は自由採番のため、メーカー商品名は引けません。' };
 return { kind: '8桁コード', detail: '店舗独自のインストアコード等の可能性があります。' };
 }
 return { kind: '不明', detail: '' };
