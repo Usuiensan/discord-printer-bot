@@ -17,16 +17,20 @@ const PROMO_PHRASES = [
 ];
 
 export function normalizeJanInput(text) {
-const digits = String(text?? '')
-.replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
-.replace(/[\s\-‐ー]/g, '');
+const raw = String(text ?? '').replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0));
+// GS1 element string from a DataBar / GS1-128 scan, e.g. prescription
+// drug PTP: (01)14987190500035, optionally followed by (17) expiry
+// and (10) lot. Only the GTIN is used for lookup.
+const aiMatch = raw.match(/\(01\)\s*(\d{14})/);
+if (aiMatch) return aiMatch[1];
+const digits = raw.replace(/[\s\-‐ー]/g, '');
 if (!/^\d+$/.test(digits)) return null;
-if (digits.length!== 8 && digits.length!== 12 && digits.length!== 13 && digits.length!== 18 && digits.length!== 20 && digits.length!== 24) return null;
+if (digits.length!== 8 && digits.length!== 12 && digits.length!== 13 && digits.length!== 14 && digits.length!== 18 && digits.length!== 20 && digits.length!== 24) return null;
 return digits;
 }
 
 export function isValidJanCheckDigit(jan) {
-if (!/^\d{8}$|^\d{12}$|^\d{13}$/.test(jan?? '')) return false;
+if (!/^\d{8}$|^\d{12}$|^\d{13}$|^\d{14}$/.test(jan?? '')) return false;
 const digits = [...jan].map(Number);
 const check = digits.pop();
 // EAN-13: weights 1,3,1,3... from the left. EAN-8: weights 3,1,3,1...
@@ -39,7 +43,7 @@ return (10 - (sum % 10)) % 10 === check;
 }
 
 export function expectedCheckDigit(jan) {
-if (!/^\d{8}$|^\d{12}$|^\d{13}$/.test(jan ?? '')) return null;
+if (!/^\d{8}$|^\d{12}$|^\d{13}$|^\d{14}$/.test(jan ?? '')) return null;
 const digits = [...jan].map(Number);
 const startWeight = jan.length === 13 ? 1 : 3;
 const sum = digits.slice(0, -1).reduce((total, digit, index) => {
@@ -185,6 +189,11 @@ const head = classifyJanCode(code.slice(0, 13));
 if (head.kind.includes('インストア')) return { kind: '値引きコード（上貼りシール）', detail: '多分、元のインストアコードに割引率を組み合わせた値引きラベルのコードです。埋め込み価格と割引率を読み解きます。' };
 if (head.kind.startsWith('通常のJAN')) return { kind: '値引きコード（上貼りシール）', detail: '元のJANに割引率を組み合わせた値引きラベルのコードです。元のJANで商品を照会します。' };
 return { kind: '20桁コード', detail: '' };
+}
+if (code.length === 14) {
+const indicator = code[0];
+const unit = indicator === '0' ? '調剤包装単位' : indicator === '1' ? '販売包装単位' : indicator === '2' ? '元梱包装単位' : '集合包装';
+return { kind: 'GTIN-14（' + unit + '）', detail: '医療用医薬品ではPTPシート等の調剤包装単位にGTIN-13へ先頭0を付けた14桁、外箱等の販売包装単位に先頭1、元梱包装単位に先頭2を使います。PMDAの医薬品情報で照会します。' };
 }
 if (code.length === 13) {
 const p3 = code.slice(0, 3);
@@ -510,6 +519,7 @@ return run;
 const waitYahooSlot = createThrottle(1000);
 const waitRakutenSlot = createThrottle(1000);
 const waitAeonSlot = createThrottle(1000);
+const waitPmdaSlot = createThrottle(1000);
 
 async function fetchJson(url, timeoutMs = 8000) {
 const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs)});
@@ -653,6 +663,26 @@ const html = fetchTextFn ? await fetchTextFn(url) : await fetchText(url);
 return parseAeonHokkaidoHtml(html, jan, url);
 }
 
+// PMDA (医薬品医療機器総合機構) official GTIN redirect: the general
+// public page lists the drug's sales name and generic name. Prescription
+// drugs carry GTIN-14 on the PTP sheet (indicator 0) and outer box (1).
+export function parsePmdaHtml(html, gtin14, url) {
+const text = String(html ?? '');
+const name = text.match(/<div class="title">([^<]+)<\/div>/)?.[1]?.trim() ?? '';
+if (!name) return [];
+const genericName = text.match(/一般名／成分名\s*:\s*<\/span>\s*<span>([^<]+)<\/span>/)?.[1]?.trim() ?? '';
+return [{ name, price: NaN, brand: '', genericName, productBrand: '', imageUrl: '', url }];
+}
+
+export async function fetchPmdaJan(jan, fetchTextFn = null) {
+const gtin14 = jan.length === 14 ? jan : jan.length === 13 ? '0' + jan : '';
+if (!gtin14) return [];
+await waitPmdaSlot();
+const url = 'https://www.pmda.go.jp/PmdaSearch/rdSearch/01/' + gtin14 + '?user=2';
+const html = fetchTextFn ? await fetchTextFn(url) : await fetchText(url);
+return parsePmdaHtml(html, gtin14, url);
+}
+
 // Fallback maker guess: many Japanese product names start with the maker
 // name (e.g. "明治 果汁グミ...", "キユーピー マヨネーズ..."). Used only when
 // the source provides no brand (Brave search results, some Rakuten items).
@@ -683,6 +713,7 @@ jan,
 name: stripInventoryStatus(representative.name),
 shortName: shortenProductName(representative.name, [brand]) || stripInventoryStatus(representative.name),
 maker: brand || guessMakerFromName(representative.name) || '不明',
+genericName: hits.find((hit) => hit.genericName)?.genericName || '',
 price,
 source,
 imageUrl: representative.imageUrl || hits.find((hit) => hit.imageUrl)?.imageUrl || '',
@@ -1075,6 +1106,7 @@ export async function fetchGeminiJan(jan, apiKey, options = {}) {
 export async function lookupJan(jan, options = {}) {
 const { yahooAppId = '', rakutenAppId = '', braveToken = '', geminiApiKey = '', geminiModel = 'gemini-3.5-flash-lite', upcItemDbEnabled = true, upcItemDbMinIntervalMs = 10000, cache = null, fetchJsonFn, fetchTextFn, fetchGeminiFn } = options;
 const aeonEnabled = options.aeonEnabled ?? Boolean(fetchTextFn);
+const pmdaEnabled = options.pmdaEnabled ?? !fetchTextFn;
 if (cache && cache[jan]) {
   if (String(cache[jan].source ?? '').startsWith('Gemini')) delete cache[jan];
   else return {...cache[jan], fromCache: true};
@@ -1098,14 +1130,19 @@ const ndlHits = await fetchNdlIsbnJan(jan, fetchTextFn).catch(() => []);
 result = buildResult(jan, ndlHits, '国立国会図書館');
 }
 }
-if (!result) {
+if (!result && jan.length === 14) {
+const pmdaHits = pmdaEnabled ? await fetchPmdaJan(jan, fetchTextFn).catch(() => []) : [];
+result = buildResult(jan, pmdaHits, 'PMDA医薬品情報');
+}
+if (!result && jan.length !== 14) {
 // All product sources run in parallel; the winner is picked by the
-// established priority Yahoo > Rakuten > Aeon > Brave > Open Food Facts,
-// with UPCitemdb as the overseas-only last product source.
-const [yahooHits, rakutenHits, aeonHits, braveHits, offHits, upcHits] = await Promise.all([
+// established priority Yahoo > Rakuten > Aeon > PMDA > Brave > Open
+// Food Facts, with UPCitemdb as the overseas-only last product source.
+const [yahooHits, rakutenHits, aeonHits, pmdaHits, braveHits, offHits, upcHits] = await Promise.all([
 yahooAppId ? fetchYahooJan(jan, yahooAppId, fetchJsonFn).catch(() => []) : [],
 rakutenAppId ? fetchRakutenJan(jan, rakutenAppId, fetchJsonFn).catch(() => []) : [],
 aeonEnabled ? fetchAeonHokkaidoJan(jan, fetchTextFn).catch(() => []) : [],
+pmdaEnabled && jan.length === 13 ? fetchPmdaJan(jan, fetchTextFn).catch(() => []) : [],
 braveToken ? fetchBraveJan(jan, braveToken, fetchJsonFn).catch(() => []) : [],
 fetchOpenFactsJan(jan, fetchJsonFn).catch(() => []),
 upcItemDbEnabled && isOverseasEan(jan) ? fetchUpcItemDbJan(jan, fetchJsonFn, upcItemDbMinIntervalMs).catch(() => []) : []
@@ -1113,6 +1150,7 @@ upcItemDbEnabled && isOverseasEan(jan) ? fetchUpcItemDbJan(jan, fetchJsonFn, upc
 result = buildResult(jan, yahooHits, 'Yahoo!ショッピング')
 ?? buildResult(jan, rakutenHits, '楽天市場')
 ?? buildResult(jan, aeonHits, 'イオンネットスーパー')
+?? buildResult(jan, pmdaHits, 'PMDA医薬品情報')
 ?? buildResult(jan, braveHits, 'Brave検索')
 ?? buildResult(jan, offHits, 'Open Food Facts')
 ?? buildResult(jan, upcHits, 'UPCitemdb');
@@ -1153,6 +1191,9 @@ const fields = [
 ];
 if (result.maker && result.maker !== '不明') {
 fields.push({ name: 'ブランド', value: result.maker, inline: true });
+}
+if (result.genericName) {
+fields.push({ name: '一般名／成分名', value: result.genericName, inline: false });
 }
 fields.push(
 { name: 'チェックデジット', value: isValidJanCheckDigit(result.jan) ? '✓ 一致' : '✗ 不一致', inline: true },

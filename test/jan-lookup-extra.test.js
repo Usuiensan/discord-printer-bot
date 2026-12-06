@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildResult, classifyJanCode, decodeInstoreCode, extractPackCount, formatJanReply, parseJanCode, parseYahooHits, summarizePrices } from '../src/janLookup.js';
+import { buildResult, classifyJanCode, decodeInstoreCode, extractPackCount, formatJanReply, lookupJan, parseJanCode, parsePmdaHtml, parseYahooHits, summarizePrices } from '../src/janLookup.js';
 
 test('extracts pack counts from case-sale names', () => {
   assert.equal(extractPackCount('大塚製薬 ポカリスエット 300ml ペットボトル 24本 1ケース'), 24);
@@ -146,4 +146,26 @@ test('8-digit GTIN starting with 0 or 2 is an RCN', () => {
     assert.match(cls.detail, /Restricted Circulation Number/);
   }
   assert.equal(classifyJanCode('49012345').kind, '通常のJAN（8桁）');
+});
+
+test('prescription drug GTIN-14 resolves through PMDA', async () => {
+  const code = '14987190500035';
+  assert.deepEqual(parseJanCode(code), { jan: code, checkDigitOk: true });
+  assert.deepEqual(parseJanCode('(01)' + code + '(17)270331(10)ABC123'), { jan: code, checkDigitOk: true });
+  assert.equal(classifyJanCode(code).kind, 'GTIN-14（販売包装単位）');
+  assert.equal(classifyJanCode('04987081753352').kind, 'GTIN-14（調剤包装単位）');
+  const html = '<div class="medicine"><div class="title">アスパラ配合錠</div><div class="text"><span>一般名／成分名 :</span> <span>Ｌ－アスパラギン酸カリウム・Ｌ－アスパラギン酸マグネシウム</span></div></div>';
+  const hits = parsePmdaHtml(html, code, 'https://example.invalid/');
+  assert.equal(hits[0].name, 'アスパラ配合錠');
+  assert.match(hits[0].genericName, /アスパラギン酸カリウム/);
+  const result = await lookupJan(code, {
+    pmdaEnabled: true,
+    fetchTextFn: async (url) => {
+      assert.match(url, /pmda\.go\.jp\/PmdaSearch\/rdSearch\/01\/14987190500035/);
+      return html;
+    }
+  });
+  assert.equal(result.name, 'アスパラ配合錠');
+  assert.equal(result.source, 'PMDA医薬品情報');
+  assert.match(result.genericName, /アスパラギン酸マグネシウム/);
 });
