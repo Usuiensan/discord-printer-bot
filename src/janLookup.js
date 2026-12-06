@@ -694,6 +694,11 @@ export function parseCanDoHtml(html, jan, url) {
 }
 export function parseAskulSearchHtml(html) {
   const codes = [];
+  for (const match of String(html ?? '').matchAll(/"itemIdList":\[([^\]]*)\]/g)) {
+    for (const code of match[1].matchAll(/"([A-Za-z0-9]+)"/g)) {
+      if (!codes.includes(code[1])) codes.push(code[1]);
+    }
+  }
   for (const match of String(html ?? '').matchAll(/href=["'](?:https?:\/\/[^"']*)?\/p\/([A-Za-z0-9]+)\/?(?:\?[^"']*)?["']/g)) {
     if (!codes.includes(match[1])) codes.push(match[1]);
     if (codes.length >= 5) break;
@@ -747,11 +752,45 @@ export async function fetchDaisoJan(jan, fetchTextFn = null) {
     throw error;
   }
 }
+
+export function parseWattsSearchHtml(html, jan) {
+  const hits = [];
+  const source = String(html ?? '');
+  let index = 0;
+  while ((index = source.indexOf('searchResult.push(', index)) >= 0) {
+    const start = source.indexOf('{', index);
+    if (start < 0) break;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let i = start; i < source.length; i += 1) {
+      const ch = source[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+      } else if (ch === '"') inString = true;
+      else if (ch === '{') depth += 1;
+      else if (ch === '}' && --depth === 0) { end = i; break; }
+    }
+    if (end < 0) break;
+    try {
+      const product = JSON.parse(source.slice(start, end + 1));
+      hits.push(...parseShopifyProductJson(product, jan, `https://watts-online.jp/products/${product.handle ?? ''}`));
+    } catch { /* ignore malformed embedded JSON */ }
+    index = end + 1;
+  }
+  return hits;
+}
+
 export async function fetchWattsJan(jan, fetchTextFn = null) {
   if (jan.length !== 13) return [];
   await waitRetailSlots.watts();
   const searchUrl = 'https://watts-online.jp/search?type=product&q=' + encodeURIComponent(jan);
   const html = await fetchTextLimited(searchUrl, fetchTextFn);
+  const embedded = parseWattsSearchHtml(html, jan);
+  if (embedded.length) return embedded;
   const handles = [];
   for (const match of html.matchAll(/\/products\/([0-9]+)/g)) {
     if (!handles.includes(match[1])) handles.push(match[1]);

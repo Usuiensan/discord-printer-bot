@@ -8,7 +8,8 @@ parseAskulProductHtml,
 parseAskulSearchHtml,
 parseBraveResults,
 parseCanDoHtml,
-parseShopifyProductJson
+parseShopifyProductJson,
+parseWattsSearchHtml
 } from '../src/janLookup.js';
 
 const candoHtml = `<html><head>
@@ -99,4 +100,12 @@ test('askul set sales unit does not adopt the set total', () => {
   const html = `<html><head><title>カットガーゼS 10P 1セット(12個入) - アスクル</title></head><body>
     <p>JANコード：4959512504970 販売単位：1セット(12個入) 価格 ￥1,476（税込）</p></body></html>`;
   assert.equal(parseAskulProductHtml(html, '4959512504970', 'https://www.askul.co.jp/p/APP2206/')[0].price, null);
+});
+
+test('askul itemIdList and watts embedded search json are parsed', () => {
+  assert.deepEqual(parseAskulSearchHtml('<script>TRYLION_SEARCH.Env.PAGE = {"itemIdList":["J830441"]}</script>'), ['J830441']);
+  const html = `<script>searchResult.push({"title":"ネックウォーマー 黒 308468","handle":"51769","vendor":"ワッツオンライン","variants":[{"price":22000,"barcode":"4570190784463"}],"images":["//watts-online.jp/cdn/shop/files/x.jpg"]});</script>`;
+  const hits = parseWattsSearchHtml(html, '4570190784463');
+  assert.equal(hits[0].price, 220);
+  assert.equal(hits[0].url, 'https://watts-online.jp/products/51769');
 });
