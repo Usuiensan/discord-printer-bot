@@ -1,6 +1,7 @@
 import { readFile, writeFile, mkdir} from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { EscPosBuilder } from './escpos.js';
+import { drugPriceText, findDrugPrice } from './drugPrice.js';
 
 // JAN (EAN) lookup: Yahoo! Shopping API v3 (jan_code direct search) as the
 // primary source, Rakuten Ichiba API (keyword=JAN, caption-verified) as a
@@ -1117,7 +1118,14 @@ const aeonEnabled = options.aeonEnabled ?? Boolean(fetchTextFn);
 const pmdaEnabled = options.pmdaEnabled ?? false;
 if (cache && cache[jan]) {
   if (String(cache[jan].source ?? '').startsWith('Gemini')) delete cache[jan];
-  else return {...cache[jan], fromCache: true};
+  else {
+    const cached = { ...cache[jan], fromCache: true };
+    if (options.drugPriceIndex && !cached.drugPrice) {
+      const entry = findDrugPrice(options.drugPriceIndex, { gtin: jan, name: cached.name });
+      if (entry) cached.drugPrice = entry;
+    }
+    return cached;
+  }
 }
 if (jan.length === 18) return lookupJan(jan.slice(0, 13), options);
 if (jan.length === 20 && classifyJanCode(jan.slice(0, 13)).kind.startsWith('通常のJAN')) return lookupJan(jan.slice(0, 13), options);
@@ -1167,6 +1175,10 @@ const brand = offHits.find((hit) => hit.brand)?.brand ?? upcHits.find((hit) => h
 if (brand) result = { ...result, maker: brand };
 }
 }
+if (result && options.drugPriceIndex && !result.drugPrice) {
+const entry = findDrugPrice(options.drugPriceIndex, { gtin: jan, name: result.name });
+if (entry) result = { ...result, drugPrice: entry };
+}
 if (!result && geminiApiKey) {
 result = await fetchGeminiJan(jan, geminiApiKey, { model: geminiModel, fetchFn: fetchGeminiFn }).catch(() => null);
 }
@@ -1202,6 +1214,9 @@ fields.push({ name: 'ブランド', value: result.maker, inline: true });
 }
 if (result.genericName) {
 fields.push({ name: '一般名／成分名', value: result.genericName, inline: false });
+}
+if (result.drugPrice) {
+fields.push({ name: '薬価', value: drugPriceText(result.drugPrice).replace(/^薬価 /, '') + '（薬価基準）', inline: true });
 }
 fields.push(
 { name: 'チェックデジット', value: isValidJanCheckDigit(result.jan) ? '✓ 一致' : '✗ 不一致', inline: true },

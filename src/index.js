@@ -35,6 +35,7 @@ import { isOwnBotMessage } from './messageFilters.js';
 import { withErrorMention, withSilentFlags } from './discordMessageOptions.js';
 import { acknowledgeSlotInteraction, buildSlotMessage, drawSlot } from './slot.js';
 import { buildJanEmbedData, buildJanLabelBytes, classifyJanCode, decodeBookCode, decodeInstoreCode, decodeMagazineCode, expectedCheckDigit, gs1Country, fetchMakerOwner, formatJanReply, isValidJanCheckDigit, loadJanCache, lookupJan, makerCodeOf, parseJanCodes, saveJanCache } from './janLookup.js';
+import { ensureDrugPriceIndex } from './drugPrice.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SEQUENCE_STATE_PATH = join(__dirname, '..', 'run', 'print-sequence.json');
@@ -79,6 +80,14 @@ const aiDeepRetryContexts = new Map();
 const watchedChannelIds = new Set(config.channelIds ?? [config.channelId]);
 const janLookupChannelIds = new Set(config.janLookupChannelIds ?? []);
 let janCache = null;
+let drugPriceIndexPromise = null;
+
+function ensureDrugPriceIndexCached() {
+  if (!drugPriceIndexPromise) {
+    drugPriceIndexPromise = ensureDrugPriceIndex(config.drugPriceIndexPath).catch(() => null);
+  }
+  return drugPriceIndexPromise;
+}
 
 async function ensureJanCache() {
   if (!janCache) {
@@ -153,6 +162,7 @@ async function processJanLookup(message, parsed) {
     upcItemDbEnabled: config.upcItemDbEnabled,
     aeonEnabled: true,
     pmdaEnabled: true,
+    drugPriceIndex: await ensureDrugPriceIndexCached(),
     cache
   }).catch((error) => {
     console.error(`JAN lookup failed for ${parsed.jan}:`, error);
@@ -1169,6 +1179,7 @@ async function handleJanPrintButton(interaction) {
         upcItemDbEnabled: config.upcItemDbEnabled,
         aeonEnabled: true,
         pmdaEnabled: true,
+        drugPriceIndex: await ensureDrugPriceIndexCached(),
         cache
       });
       if (result && !result.doNotCache) await saveJanCache(config.janCachePath, cache).catch(() => {});
