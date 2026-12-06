@@ -34,7 +34,7 @@ import { createPrintBatcher } from './printBatcher.js';
 import { isOwnBotMessage } from './messageFilters.js';
 import { withErrorMention, withSilentFlags } from './discordMessageOptions.js';
 import { acknowledgeSlotInteraction, buildSlotMessage, drawSlot } from './slot.js';
-import { buildJanEmbedData, buildJanLabelBytes, classifyJanCode, decodeBookCode, decodeInstoreCode, decodeMagazineCode, expectedCheckDigit, fetchMakerOwner, formatJanReply, isValidJanCheckDigit, loadJanCache, lookupJan, makerCodeOf, parseJanCode, saveJanCache } from './janLookup.js';
+import { buildJanEmbedData, buildJanLabelBytes, classifyJanCode, decodeBookCode, decodeInstoreCode, decodeMagazineCode, expectedCheckDigit, gs1Country, fetchMakerOwner, formatJanReply, isValidJanCheckDigit, loadJanCache, lookupJan, makerCodeOf, parseJanCode, saveJanCache } from './janLookup.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SEQUENCE_STATE_PATH = join(__dirname, '..', 'run', 'print-sequence.json');
@@ -155,7 +155,7 @@ async function processJanLookup(message, parsed) {
   }
   const makerInfo = await resolveJanMakerInfo(parsed.jan, result, cache);
   if (!result) {
-    const isSpecialCode = !janInfo.cls.kind.startsWith('通常のJAN') && !janInfo.cls.kind.startsWith('EAN') && !janInfo.cls.kind.startsWith('UPC-A');
+    const isSpecialCode = !janInfo.cls.kind.startsWith('通常のJAN');
     const embed = new EmbedBuilder()
       .setTitle(isSpecialCode ? janInfo.cls.kind : '商品が見つかりませんでした')
       .setColor(0x718096)
@@ -1080,6 +1080,10 @@ function buildJanInfoFields(jan, makerInfo = null) {
     { name: 'チェックデジット', value: ok ? '✓ 一致' : '✗ 不一致（末尾は ' + expectedCheckDigit(jan.length === 20 || jan.length === 18 ? jan.slice(0, 13) : jan) + ' が正しい）', inline: true },
     { name: 'コード種別', value: cls.kind, inline: true }
   ];
+  const country = gs1Country(jan);
+  if (country && country !== '日本') {
+    fields.push({ name: '発行国（GS1）', value: country, inline: true });
+  }
   const magazine = decodeMagazineCode(jan);
   if (magazine) {
     fields.push({ name: '雑誌コード', value: magazine.magazineCode, inline: true });
@@ -1113,13 +1117,13 @@ function gs1LinkButton(jan) {
 }
 
 async function resolveJanMakerInfo(jan, result, cache) {
-  if (jan.length === 20 || jan.startsWith('192') || classifyJanCode(jan).kind.includes('インストア')) return null;
+  if (jan.length === 20 || jan.length === 18 || jan.startsWith('192') || classifyJanCode(jan).kind.includes('インストア')) return null;
   const code = makerCodeOf(jan);
   if (!code) return null;
   if (result?.maker && result.maker !== '不明') return { code, owner: result.maker };
   const cacheKey = 'owner:' + code;
   if (cache && typeof cache[cacheKey] === 'string') return { code, owner: cache[cacheKey] };
-  const owner = await fetchMakerOwner(code, config.braveSearchApiKey).catch(() => '');
+  const owner = /^(45|49)/.test(jan) ? await fetchMakerOwner(code, config.braveSearchApiKey).catch(() => '') : '';
   if (owner && cache) {
     cache[cacheKey] = owner;
     await saveJanCache(config.janCachePath, cache).catch(() => {});
