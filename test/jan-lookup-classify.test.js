@@ -32,5 +32,5 @@ test('classifies publication codes', () => {
 });
 
 test('classifies overseas EAN', () => {
-  assert.equal(classifyJanCode('3012345678901').kind, 'EAN（海外等）');
+  assert.equal(classifyJanCode('3012345678901').kind, 'EAN（フランス）');
 });

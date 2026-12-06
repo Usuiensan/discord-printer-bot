@@ -141,3 +141,11 @@ test('discount stickers over a normal JAN decode the rate and search the base JA
   assert.equal(result.jan, '4516868882208');
   assert.equal(result.source, 'Yahoo!ショッピング');
 });
+
+test('overseas EAN codes show the issuing country', async () => {
+  const { classifyJanCode, gs1Country } = await import('../src/janLookup.js');
+  assert.equal(gs1Country('5420058044514'), 'ベルギー・ルクセンブルク');
+  assert.equal(classifyJanCode('5420058044514').kind, 'EAN（ベルギー・ルクセンブルク）');
+  assert.equal(gs1Country('8801234567890'), '韓国');
+  assert.equal(gs1Country('9784072966969'), null);
+});
