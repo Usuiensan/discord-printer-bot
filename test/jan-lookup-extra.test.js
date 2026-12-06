@@ -195,3 +195,12 @@ test('drug price index joins MEDIS HOT master with SSK price master', async () =
   const byName = findDrugPrice(index, { gtin: '04987497303202', name: 'ヘパリン類似物質外用泡状スプレー0.3%「ニットー」' });
   assert.equal(byName.price, 6.3);
 });
+
+test('release-calendar Brave hit is not adopted as a product name', () => {
+  const json = { web: { results: [{
+    title: '楽器の発売日カレンダー2023年10月1日 ~ 2023年10月31日',
+    url: 'https://matome-search.com/release-calendar/search?category=MusicalInstruments&ym=2023-10&d=1',
+    description: '0840006677222'
+  }] } };
+  assert.deepEqual(parseBraveResults(json, '0840006677222'), []);
+});

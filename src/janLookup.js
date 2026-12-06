@@ -548,7 +548,7 @@ const blockedHost = (url) => {
 try {
 const host = new URL(url).hostname;
 return host.endsWith('.go.jp') || host === 'go.jp' || host === 'monolog.r-n-i.jp' ||
-host === 'barcode.xyz' || host.endsWith('.barcode.xyz') || /file-download/.test(url);
+host === 'barcode.xyz' || host.endsWith('.barcode.xyz') || host === 'matome-search.com' || /file-download/.test(url);
 } catch {
 return true;
 }
@@ -603,6 +603,7 @@ if (/[ぁ-んァ-ヶ一-龥]/.test(name)) score += 15;
 if (url.includes('/-/en/') || /Food, Beverages & Alcohol/.test(rawTitle)) score -= 25;
 if (brand) score += 10;
 if (/(新発売|お知らせ|プレスリリース|口コミ|レビュー|評判|ブログ|特売)/.test(rawTitle)) score -= 25;
+if (/(発売日カレンダー|リリースカレンダー)/.test(rawTitle)) continue;
 if (/(ケース|まとめ買い|業務用)/.test(name) || /[×xX]\s*\d+/.test(name)) score -= 8;
 if (/^(イオン北海道|ネットで楽宅便)/.test(name)) score -= 30;
 candidates.push({
