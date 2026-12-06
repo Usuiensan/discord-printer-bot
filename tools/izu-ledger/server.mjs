@@ -17,6 +17,11 @@ const HOST = process.env.IZU_LEDGER_HOST || '0.0.0.0';
 const PATH_SECRET = process.env.IZU_LEDGER_PATH_SECRET || '';
 const SHEET_TOKEN = process.env.IZU_LEDGER_SHEET_TOKEN || '';
 const POLLER_TOKEN = process.env.IZU_LEDGER_POLLER_TOKEN || '';
+// AI receipt recognition relay (VM102): the Gemini key stays on VM102 in
+// its existing env; CT100 only holds a relay token. Photo is forwarded
+// for recognition and never stored here.
+const AI_RELAY_URL = process.env.IZU_AI_RELAY_URL || '';
+const AI_RELAY_TOKEN = process.env.IZU_AI_RELAY_TOKEN || '';
 const BOT_ENV_PATH = process.env.IZU_LEDGER_BOT_ENV || '/opt/discord-printer-bot/.env';
 export const DEFAULT_NAMES = ['よるみゃ','エフギア','てぬて','せい','うすいえんさん','subarunyan','紫曽','りーふ','つみき','ひなた','椅子','nodacchi','IYA','ぴまん！','ふぁぼにゃん'];
 const NAMES = (process.env.IZU_LEDGER_NAMES || '').split(',').map(s => s.trim()).filter(Boolean);
@@ -121,6 +126,78 @@ function sheetRateOk(now = Date.now()) {
   if (sheetHits.length >= 120) return false;
   sheetHits.push(now);
   return true;
+}
+// ---- AI receipt extraction: validate/sanitize model output ----
+// Printed payment total and item-derived sum are kept separate; a
+// mismatch is reported, never silently "fixed".
+function cleanMoney(v, { allowNegative = false } = {}) {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Math.round(Number(v));
+  if (!Number.isFinite(n)) return null;
+  if (allowNegative ? (n < -1_000_000 || n > 1_000_000) : (n < 0 || n > 1_000_000)) return null;
+  return n;
+}
+export function sanitizeReceiptAi(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const store = typeof raw.store === 'string' ? raw.store.trim().slice(0, 40) : '';
+  const date = typeof raw.date === 'string' && /^\d{4}-\d{2}-\d{2}( \d{2}:\d{2})?$/.test(raw.date.trim())
+    ? raw.date.trim() : null;
+  const total = cleanMoney(raw.total);
+  const items = [];
+  for (const i of Array.isArray(raw.items) ? raw.items.slice(0, 50) : []) {
+    if (!i || typeof i !== 'object') continue;
+    const name = String(i.name ?? '').trim().slice(0, 100);
+    if (!name) continue;
+    const qtyRaw = Math.round(Number(i.qty));
+    const qty = Number.isFinite(qtyRaw) && qtyRaw >= 1 && qtyRaw <= 999 ? qtyRaw : 1;
+    let unitPrice = cleanMoney(i.unitPrice, { allowNegative: true });
+    const subtotal = cleanMoney(i.subtotal, { allowNegative: true });
+    if (unitPrice === null && subtotal !== null && qty > 0 && subtotal % qty === 0) {
+      unitPrice = subtotal / qty;
+    }
+    items.push({ name, unitPrice, qty, subtotal });
+  }
+  const itemsSum = items.length && items.every(i => i.subtotal !== null || i.unitPrice !== null)
+    ? items.reduce((s, i) => s + (i.subtotal ?? i.unitPrice * i.qty), 0) : null;
+  const discrepancy = (total !== null && itemsSum !== null && total !== itemsSum)
+    ? total - itemsSum : null;
+  return { store, date, total, items, itemsSum, discrepancy };
+}
+// Receipt AI calls share the VM102 Gemini quota with subtitle work:
+// keep them slow and few.
+const aiHits = [];
+let aiInFlight = 0;
+function aiRateOk(now = Date.now()) {
+  while (aiHits.length && aiHits[0] < now - 60_000) aiHits.shift();
+  if (aiHits.length >= 10 || aiInFlight >= 2) return false;
+  aiHits.push(now);
+  return true;
+}
+async function receiptAiResponse(body) {
+  if (!AI_RELAY_URL || !AI_RELAY_TOKEN) return { status: 503, value: { error: 'AI認識は未設定です' } };
+  const m = typeof body?.image === 'string'
+    && body.image.match(/^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/);
+  if (!m || m[2].length > 6_000_000) return { status: 400, value: { error: '画像を確認してください' } };
+  if (!aiRateOk()) return { status: 429, value: { error: 'AI認識が混み合っています。少し待ってください' } };
+  aiInFlight++;
+  try {
+    const res = await fetch(AI_RELAY_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${AI_RELAY_TOKEN}` },
+      body: JSON.stringify({ mimeType: `image/${m[1]}`, imageBase64: m[2] }),
+      signal: AbortSignal.timeout(50_000),
+    });
+    if (!res.ok) return { status: 502, value: { error: `AI認識に失敗しました（中継 HTTP ${res.status}）` } };
+    const clean = sanitizeReceiptAi(await res.json().catch(() => null));
+    if (!clean || (!clean.store && clean.total === null && !clean.items.length)) {
+      return { status: 502, value: { error: 'AI認識で読み取れませんでした' } };
+    }
+    return { status: 200, value: { ...clean, source: 'ai' } };
+  } catch {
+    return { status: 502, value: { error: 'AI認識に接続できませんでした' } };
+  } finally {
+    aiInFlight--;
+  }
 }
 function pollerOk(req) {
   return POLLER_TOKEN && req.headers.authorization === `Bearer ${POLLER_TOKEN}`;
@@ -235,6 +312,11 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' && p === '/api/jan') {
       return sendJson(res, 200, await janLookupResponse(url.searchParams.get('code') || ''));
+    }
+    if (req.method === 'POST' && p === '/api/receipt-ai') {
+      const body = JSON.parse((await readBody(req, 7 * 1024 * 1024)).toString('utf8'));
+      const r = await receiptAiResponse(body);
+      return sendJson(res, r.status, r.value);
     }
     if (req.method === 'POST' && p === '/api/entries') {
       const body = JSON.parse((await readBody(req)).toString('utf8'));
