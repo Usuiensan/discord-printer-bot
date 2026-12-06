@@ -525,6 +525,13 @@ const waitYahooSlot = createThrottle(1000);
 const waitRakutenSlot = createThrottle(1000);
 const waitAeonSlot = createThrottle(1000);
 const waitPmdaSlot = createThrottle(1000);
+const waitRetailSlots = {
+  cando: createThrottle(1000),
+  daiso: createThrottle(1000),
+  watts: createThrottle(1000),
+  askul: createThrottle(1000),
+  bravePage: createThrottle(1000)
+};
 
 async function fetchJson(url, timeoutMs = 8000) {
 const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs)});
@@ -540,6 +547,242 @@ url.searchParams.set('jan_code', jan);
 url.searchParams.set('results', '30');
 const json = await fetchJsonFn(url.toString());
 return parseYahooHits(json, jan, jan.startsWith('491'));
+}
+
+
+// --- Retail page price extraction ---
+// A set/lot total must never be adopted as the unit price. Explicit
+// per-unit spellings (¥110 / 1個, 110円/個, 1個あたり110円) win; a page
+// that only shows a set total yields no price.
+function validRetailPrice(value) {
+  const price = Number(value);
+  return Number.isFinite(price) && price >= 10 && price <= 1000000 ? Math.round(price) : null;
+}
+export function extractExplicitUnitPrice(text) {
+  const normalized = String(text ?? '').normalize('NFKC').replace(/,/g, '');
+  const patterns = [
+    /(?:¥|￥)\s*(\d+)\s*\/\s*1\s*(?:個|本|袋|枚|箱|パック|セット)?/,
+    /(\d+)\s*円\s*\/\s*1?\s*(?:個|本|袋|枚|箱|パック)/,
+    /1\s*(?:個|本|袋|枚|箱|パック)あたり\s*(?:¥|￥)?\s*(\d+)\s*円?/,
+    /単価\s*[:：]?\s*(?:¥|￥)?\s*(\d+)\s*円?/
+  ];
+  for (const pattern of patterns) {
+    const price = validRetailPrice(normalized.match(pattern)?.[1]);
+    if (price) return price;
+  }
+  return null;
+}
+export function extractSnippetPrice(text) {
+  const explicit = extractExplicitUnitPrice(text);
+  if (explicit) return explicit;
+  const normalized = String(text ?? '').normalize('NFKC');
+  // Set/lot context without an explicit per-unit price: the visible
+  // amount is the lot total, not the JAN item's price.
+  if (/1セット\s*\d+\s*(?:個|本|袋|枚)入|セット価格|ケース販売|まとめ買い/.test(normalized)) return null;
+  const match = normalized.match(/([0-9][0-9,]*)\s*円/) || normalized.match(/[¥￥]\s*([0-9][0-9,]*)/);
+  return match ? validRetailPrice(match[1].replace(/,/g, '')) : null;
+}
+function decodeHtmlEntities(text) {
+  return String(text ?? '')
+    .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&nbsp;/g, ' ')
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)));
+}
+function htmlToText(html) {
+  return decodeHtmlEntities(String(html ?? '')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' '))
+    .replace(/\s+/g, ' ').trim();
+}
+function metaContent(html, property) {
+  const pattern = new RegExp('<meta[^>]+(?:property|name)=["\']' + property.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '["\'][^>]+content=["\']([^"\']+)["\']', 'i');
+  const reverse = new RegExp('<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']' + property.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '["\']', 'i');
+  return decodeHtmlEntities(String(html ?? '').match(pattern)?.[1] ?? String(html ?? '').match(reverse)?.[1] ?? '');
+}
+export function extractPageUnitPrice(html, jan) {
+  const text = htmlToText(html);
+  if (jan && !String(html ?? '').includes(jan) && !text.includes(jan)) return null;
+  const explicit = extractExplicitUnitPrice(text);
+  if (explicit) return explicit;
+  if (/1セット\s*\d+\s*(?:個|本|袋|枚)入|セット価格|ケース販売/.test(text)) return null;
+  const metaPrice = validRetailPrice(metaContent(html, 'product:price:amount'));
+  if (metaPrice) return metaPrice;
+  const jsonLdPrice = validRetailPrice(String(html ?? '').match(/"price"\s*:\s*"?([0-9]+(?:\.[0-9]+)?)"?/)?.[1]);
+  if (jsonLdPrice) return jsonLdPrice;
+  const labelled = text.normalize('NFKC').match(/価格\s*[:：]?\s*(?:¥|￥)\s*([0-9,]+)\s*(?:円)?\s*[（(]税込[）)]/);
+  return labelled ? validRetailPrice(labelled[1].replace(/,/g, '')) : null;
+}
+async function fetchTextLimited(url, fetchTextFn = null, maxBytes = 1000000) {
+  if (fetchTextFn) {
+    const text = await fetchTextFn(url);
+    return String(text ?? '').slice(0, maxBytes);
+  }
+  const parsed = new URL(url);
+  if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('unsupported protocol');
+  const response = await fetch(url, {
+    headers: { Accept: 'text/html,application/json,*/*', 'User-Agent': 'discord-printer-bot-jan/1.0 (personal use)' },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(8000)
+  });
+  if (!response.ok) throw new Error('HTTP ' + response.status + ' for ' + parsed.hostname);
+  const finalHost = new URL(response.url || url).hostname;
+  if (finalHost !== parsed.hostname) throw new Error('cross-host redirect for ' + parsed.hostname);
+  if (!response.body) return (await response.text()).slice(0, maxBytes);
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) { await reader.cancel(); throw new Error('response too large for ' + parsed.hostname); }
+    chunks.push(value);
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))));
+}
+function isBlockedRetailHost(url) {
+  try {
+    const host = new URL(url).hostname;
+    return host.endsWith('.go.jp') || host === 'go.jp' || host === 'monolog.r-n-i.jp' ||
+      host === 'barcode.xyz' || host.endsWith('.barcode.xyz');
+  } catch { return true; }
+}
+export async function enrichBraveHitPrice(hit, jan, fetchTextFn = null) {
+  if (!hit || hit.price || !hit.url || isBlockedRetailHost(hit.url)) return hit;
+  await waitRetailSlots.bravePage();
+  const html = await fetchTextLimited(hit.url, fetchTextFn);
+  const price = extractPageUnitPrice(html, jan);
+  return price ? { ...hit, price } : hit;
+}
+export function parseShopifyProductJson(json, jan, url) {
+  if (!json || typeof json !== 'object') return [];
+  const body = String(json.body_html ?? '');
+  const variants = Array.isArray(json.variants) ? json.variants : [];
+  const variant = variants.find((entry) => String(entry?.barcode ?? '') === jan) ?? variants[0];
+  const identified = String(json.handle ?? '') === jan || body.includes(jan) ||
+    variants.some((entry) => String(entry?.barcode ?? '') === jan);
+  if (!identified || !json.title || !variant) return [];
+  // Shopify Ajax product JSON prices are in the currency subunit (sen).
+  const price = validRetailPrice(Number(variant.price) / 100);
+  const image = String(json.featured_image ?? json.images?.[0] ?? '');
+  return [{
+    name: String(json.title),
+    price,
+    brand: String(json.vendor ?? ''),
+    productBrand: '',
+    imageUrl: image.startsWith('//') ? 'https:' + image : image,
+    url
+  }];
+}
+export function parseCanDoHtml(html, jan, url) {
+  const text = htmlToText(html);
+  if (!text.includes(jan) && !String(html ?? '').includes(jan)) return [];
+  let name = metaContent(html, 'og:title') ||
+    decodeHtmlEntities(String(html ?? '').match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1]?.replace(/<[^>]+>/g, '') ?? '') ||
+    decodeHtmlEntities(String(html ?? '').match(/<title>([^<]+)<\/title>/i)?.[1] ?? '');
+  name = name.split(/[|｜]/)[0].replace(/\s+/g, ' ').trim();
+  if (!name) return [];
+  return [{
+    name,
+    price: extractPageUnitPrice(html, jan),
+    brand: 'Can★Do',
+    productBrand: '',
+    imageUrl: metaContent(html, 'og:image'),
+    url
+  }];
+}
+export function parseAskulSearchHtml(html) {
+  const codes = [];
+  for (const match of String(html ?? '').matchAll(/href=["'](?:https?:\/\/[^"']*)?\/p\/([A-Za-z0-9]+)\/?(?:\?[^"']*)?["']/g)) {
+    if (!codes.includes(match[1])) codes.push(match[1]);
+    if (codes.length >= 5) break;
+  }
+  return codes;
+}
+export function parseAskulProductHtml(html, jan, url) {
+  const text = htmlToText(html);
+  if (!text.includes(jan) && !String(html ?? '').includes(jan)) return [];
+  let name = '';
+  const jsonLdName = String(html ?? '').match(/"@type"\s*:\s*"Product"[\s\S]*?"name"\s*:\s*"([^"]+)"/)?.[1];
+  name = decodeHtmlEntities(jsonLdName || metaContent(html, 'og:title') ||
+    String(html ?? '').match(/<title>([^<]+)<\/title>/i)?.[1] || '');
+  name = name.split(/\s*[-–—]\s*アスクル/)[0].replace(/\s+/g, ' ').trim();
+  if (!name) return [];
+  const salesUnit = text.match(/販売単位\s*[:：]?\s*([^\s]+(?:（[^）]+）)?)/)?.[1] ?? '';
+  const lotMatch = salesUnit.match(/1(?:箱|ケース)\s*[（(]\s*(\d+)\s*(?:本|個|袋|枚)入/);
+  let price = extractExplicitUnitPrice(text);
+  if (!price && !(lotMatch && Number(lotMatch[1]) > 1)) price = extractPageUnitPrice(html, jan);
+  return [{
+    name,
+    price,
+    brand: '',
+    productBrand: '',
+    imageUrl: metaContent(html, 'og:image'),
+    url
+  }];
+}
+async function fetchShopifyJan(url, jan, fetchTextFn) {
+  const text = await fetchTextLimited(url, fetchTextFn);
+  return parseShopifyProductJson(JSON.parse(text), jan, url.replace(/\.js$/, ''));
+}
+export async function fetchCanDoJan(jan, fetchTextFn = null) {
+  if (jan.length !== 13) return [];
+  await waitRetailSlots.cando();
+  const url = 'https://ec.cando-web.co.jp/item/' + jan;
+  try {
+    return parseCanDoHtml(await fetchTextLimited(url, fetchTextFn), jan, url);
+  } catch (error) {
+    if (/HTTP 404/.test(String(error?.message ?? error))) return [];
+    throw error;
+  }
+}
+export async function fetchDaisoJan(jan, fetchTextFn = null) {
+  if (jan.length !== 13) return [];
+  await waitRetailSlots.daiso();
+  try {
+    return await fetchShopifyJan('https://jp.daisonet.com/products/' + jan + '.js', jan, fetchTextFn);
+  } catch (error) {
+    if (/HTTP 404/.test(String(error?.message ?? error))) return [];
+    throw error;
+  }
+}
+export async function fetchWattsJan(jan, fetchTextFn = null) {
+  if (jan.length !== 13) return [];
+  await waitRetailSlots.watts();
+  const searchUrl = 'https://watts-online.jp/search?type=product&q=' + encodeURIComponent(jan);
+  const html = await fetchTextLimited(searchUrl, fetchTextFn);
+  const handles = [];
+  for (const match of html.matchAll(/\/products\/([0-9]+)/g)) {
+    if (!handles.includes(match[1])) handles.push(match[1]);
+    if (handles.length >= 5) break;
+  }
+  for (const handle of handles) {
+    try {
+      const hits = await fetchShopifyJan('https://watts-online.jp/products/' + handle + '.js', jan, fetchTextFn);
+      if (hits.length) return hits;
+    } catch (error) {
+      if (!/HTTP 404/.test(String(error?.message ?? error))) throw error;
+    }
+  }
+  return [];
+}
+export async function fetchAskulJan(jan, fetchTextFn = null) {
+  if (jan.length !== 13) return [];
+  await waitRetailSlots.askul();
+  const searchUrl = 'https://www.askul.co.jp/ksearch/?fluxSearch=ON&searchWord=' + encodeURIComponent(jan);
+  const codes = parseAskulSearchHtml(await fetchTextLimited(searchUrl, fetchTextFn));
+  const hits = [];
+  for (const code of codes) {
+    const url = 'https://www.askul.co.jp/p/' + code + '/';
+    try {
+      hits.push(...parseAskulProductHtml(await fetchTextLimited(url, fetchTextFn), jan, url));
+    } catch (error) {
+      if (!/HTTP 404/.test(String(error?.message ?? error))) throw error;
+    }
+  }
+  hits.sort((a, b) => Number(Boolean(b.price)) - Number(Boolean(a.price)));
+  return hits.length ? [hits[0]] : [];
 }
 
 export function parseBraveResults(json, jan) {
@@ -568,9 +811,7 @@ const text = rawTitle + ' ' + description;
 const exactInText = text.includes(jan);
 const exactInUrl = url.includes(jan);
 if (!exactInText && !exactInUrl) continue;
-const priceMatch = text.match(/([0-9][0-9,]*)\s*円/) || text.match(/[¥￥]\s*([0-9][0-9,]*)/);
-let price = priceMatch ? Number(priceMatch[1].replace(/,/g, '')) : null;
-if (!Number.isFinite(price) || price < 10 || price > 1000000) price = null;
+let price = extractSnippetPrice(text);
 const titleParts = rawTitle.split(/\s*[|｜]\s*/).filter(Boolean);
 let name = (titleParts[0] ?? '')
 .replace(/^Amazon\.co\.jp\s*[:：]\s*/i, '')
@@ -720,6 +961,7 @@ return a.name.length - b.name.length;
 })[0];
 return {
 jan,
+lookupVersion: 2,
 name: stripInventoryStatus(representative.name),
 shortName: shortenProductName(representative.name, [brand]) || stripInventoryStatus(representative.name),
 maker: brand || guessMakerFromName(representative.name) || '不明',
@@ -1119,6 +1361,7 @@ const aeonEnabled = options.aeonEnabled ?? Boolean(fetchTextFn);
 const pmdaEnabled = options.pmdaEnabled ?? false;
 if (cache && cache[jan]) {
   if (String(cache[jan].source ?? '').startsWith('Gemini')) delete cache[jan];
+  else if (!cache[jan].price && cache[jan].lookupVersion !== 2) delete cache[jan];
   else {
     const cached = { ...cache[jan], fromCache: true };
     if (options.drugPriceIndex && !cached.drugPrice) {
@@ -1132,6 +1375,7 @@ if (jan.length === 18) return lookupJan(jan.slice(0, 13), options);
 if (jan.length === 20 && classifyJanCode(jan.slice(0, 13)).kind.startsWith('通常のJAN')) return lookupJan(jan.slice(0, 13), options);
 
 let result = null;
+let braveHits = [];
 if (jan.length === 13 && jan.startsWith('278')) {
 const hits = await fetchIsdnJan(jan, fetchTextFn).catch(() => []);
 const isdnResult = buildResult(jan, hits, '同人誌DB（ISDN）');
@@ -1155,7 +1399,7 @@ if (!result && jan.length !== 14) {
 // All product sources run in parallel; the winner is picked by the
 // established priority Yahoo > Rakuten > Aeon > PMDA > Brave > Open
 // Food Facts, with UPCitemdb as the overseas-only last product source.
-const [yahooHits, rakutenHits, aeonHits, pmdaHits, braveHits, offHits, upcHits] = await Promise.all([
+const [yahooHits, rakutenHits, aeonHits, pmdaHits, braveHitsRaw, offHits, upcHits] = await Promise.all([
 yahooAppId ? fetchYahooJan(jan, yahooAppId, fetchJsonFn).catch(() => []) : [],
 rakutenAppId ? fetchRakutenJan(jan, rakutenAppId, fetchJsonFn).catch(() => []) : [],
 aeonEnabled ? fetchAeonHokkaidoJan(jan, fetchTextFn).catch(() => []) : [],
@@ -1164,6 +1408,7 @@ braveToken ? fetchBraveJan(jan, braveToken, fetchJsonFn).catch(() => []) : [],
 fetchOpenFactsJan(jan, fetchJsonFn).catch(() => []),
 upcItemDbEnabled && isOverseasEan(jan) ? fetchUpcItemDbJan(jan, fetchJsonFn, upcItemDbMinIntervalMs).catch(() => []) : []
 ]);
+braveHits = braveHitsRaw;
 result = buildResult(jan, yahooHits, 'Yahoo!ショッピング')
 ?? buildResult(jan, rakutenHits, '楽天市場')
 ?? buildResult(jan, aeonHits, 'イオンネットスーパー')
@@ -1176,6 +1421,36 @@ const brand = offHits.find((hit) => hit.brand)?.brand ?? upcHits.find((hit) => h
 if (brand) result = { ...result, maker: brand };
 }
 }
+let retailTransientError = false;
+if (!result?.price && jan.length === 13 && (options.retailEnabled ?? false)) {
+  const retailSources = [
+    ['キャンドゥ', fetchCanDoJan],
+    ['ダイソーネットストア', fetchDaisoJan],
+    ['ワッツオンライン', fetchWattsJan],
+    ['アスクル', fetchAskulJan]
+  ];
+  const settled = await Promise.all(retailSources.map(async ([source, fetcher]) => {
+    try { return { source, hits: await fetcher(jan, fetchTextFn) }; }
+    catch { retailTransientError = true; return { source, hits: [] }; }
+  }));
+  const priced = settled.find((entry) => entry.hits.some((hit) => hit.price));
+  const identified = settled.find((entry) => entry.hits.length);
+  const chosen = priced ?? (!result ? identified : null);
+  if (chosen) {
+    const retailResult = buildResult(jan, chosen.hits, chosen.source);
+    if (retailResult) {
+      if (result?.maker && result.maker !== '不明' && retailResult.maker === '不明') retailResult.maker = result.maker;
+      result = retailResult;
+    }
+  }
+  if (!result?.price && braveHits?.length && !braveHits[0].price) {
+    try {
+      const enriched = await enrichBraveHitPrice(braveHits[0], jan, fetchTextFn);
+      if (enriched.price) result = buildResult(jan, [enriched], 'Brave検索');
+    } catch { retailTransientError = true; }
+  }
+}
+if (result && !result.price && retailTransientError) delete result.lookupVersion;
 if (result && options.drugPriceIndex && !result.drugPrice) {
 const entry = findDrugPrice(options.drugPriceIndex, { gtin: jan, name: result.name });
 if (entry) result = { ...result, drugPrice: entry };

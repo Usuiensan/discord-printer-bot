@@ -161,6 +161,7 @@ async function processJanLookup(message, parsed) {
     geminiModel: config.geminiModel,
     upcItemDbEnabled: config.upcItemDbEnabled,
     aeonEnabled: true,
+    retailEnabled: true,
     pmdaEnabled: true,
     drugPriceIndex: await ensureDrugPriceIndexCached(),
     cache
@@ -168,7 +169,7 @@ async function processJanLookup(message, parsed) {
     console.error(`JAN lookup failed for ${parsed.jan}:`, error);
     return null;
   });
-  if ((result && !wasCached && !result.doNotCache) || (wasCached && !cache[parsed.jan])) {
+  if (result && !result.doNotCache) {
     await saveJanCacheQueued(cache);
   }
   const makerInfo = await resolveJanMakerInfo(parsed.jan, result, cache);
@@ -1160,7 +1161,7 @@ async function handleJanPrintButton(interaction) {
   try {
     const cache = await ensureJanCache();
     let result = cache[jan] ?? null;
-    if (result?.source?.startsWith('Gemini')) {
+    if (result?.source?.startsWith('Gemini') || (result && !result.price && result.lookupVersion !== 2)) {
       delete cache[jan];
       result = null;
     }
@@ -1173,6 +1174,7 @@ async function handleJanPrintButton(interaction) {
         geminiModel: config.geminiModel,
         upcItemDbEnabled: config.upcItemDbEnabled,
         aeonEnabled: true,
+    retailEnabled: true,
         pmdaEnabled: true,
         drugPriceIndex: await ensureDrugPriceIndexCached(),
         cache
