@@ -177,7 +177,7 @@ return { kind: '18桁コード', detail: '' };
 }
 if (code.length === 24) {
 const tail = classifyJanCode(code.slice(11));
-if (tail.kind.includes('インストア')) return { kind: '値引きコード（24桁）', detail: 'イオン北海道の値引きラベルで、日付（4桁）・値引き種別コードらしい7桁・元のインストアコード13桁を組み合わせた形式です。元の埋め込み価格は読めますが、割引率はコードだけでは分かりません。' };
+if (tail.kind.includes('インストア')) return { kind: '値引きコード（24桁）', detail: 'イオン北海道の値引きラベルで、値引き日（4桁）・値引き処理種別コード（7桁）・元のインストアコード13桁を組み合わせた形式です。' };
 return { kind: '24桁コード', detail: '' };
 }
 if (code.length === 20) {
@@ -285,15 +285,25 @@ const checkTarget = code.length === 20 ? code.slice(0, 13) : code.length === 24 
 if ((code.length === 12 || code.length === 13 || code.length === 20 || code.length === 24) && !isValidJanCheckDigit(checkTarget)) return null;
 if (code.length === 24) {
 // Layout confirmed from an Aeon Hokkaido label photo, printed as
-// "1206 3896715 2710018801688": date (MMDD) + 7 digits that are
-// probably a discount type code + the original 13-digit in-store
-// code. The discount rate itself is not readable from the digits:
-// the "20" in 1206 is the date, not 20% off.
+// "1206 3896715 2710018801688": discount date (MMDD) + discount
+// processing type code (7 digits) + the original 13-digit in-store
+// code (2710 = bread department, then product code, price, check
+// digit). Known type codes: 3896715 = 20% off the base price.
 const baseJan = code.slice(11);
 if (!classifyJanCode(baseJan).kind.includes('インストア')) return null;
 const basePrice = Number(baseJan.slice(8, 12));
 if (!basePrice) return null;
-return { isDiscountLabel: true, baseJan, basePrice, discountRate: null, finalPrice: null, discountDate: code.slice(0, 2) + '/' + code.slice(2, 4) };
+const discountTypeCode = code.slice(4, 11);
+const discountRate = discountTypeCode === '3896715' ? 20 : null;
+return {
+isDiscountLabel: true,
+baseJan,
+basePrice,
+discountRate,
+finalPrice: discountRate ? Math.floor(basePrice * (100 - discountRate) / 100) : null,
+discountDate: code.slice(0, 2) + '/' + code.slice(2, 4),
+discountTypeCode
+};
 }
 if (code.length === 20) {
 const head = code.slice(0, 13);
