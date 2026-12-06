@@ -161,5 +161,7 @@ export const config = {
   yahooAppId: optionalEnv('YAHOO_APP_ID', ''),
   rakutenAppId: optionalEnv('RAKUTEN_APP_ID', ''),
   braveSearchApiKey: optionalEnv('BRAVE_SEARCH_API_KEY', ''),
+  geminiApiKey: optionalEnv('GEMINI_API_KEY', ''),
+  geminiModel: optionalEnv('GEMINI_MODEL', 'gemini-3.5-flash-lite'),
   janCachePath: optionalEnv('JAN_CACHE_PATH', 'data/jan-cache.json')
 };
