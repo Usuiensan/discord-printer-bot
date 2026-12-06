@@ -56,6 +56,27 @@ test('brave identifies a product from an exact JAN page even without a price', (
   assert.equal(hits[0].price, null);
 });
 
+test('brave prefers a japanese exact-match title over the english amazon page', () => {
+  const hits = parseBraveResults({
+    web: {
+      results: [
+        {
+          title: 'Amazon.co.jp: Costco Momohime Plum Wine with Plenty of Peaches 0.6 gal (2 L) : Food, Beverages & Alcohol',
+          url: 'https://www.amazon.co.jp/-/en/Costco-Momohime-Plum-Plenty-Peaches/dp/B0CXT58TXT',
+          description: 'Manufacturer Part Number: 4904046078015'
+        },
+        {
+          title: 'コストコ 【 】桃姫 とろこく桃たっぷり梅酒 2L : イーコストヤフーショップ - 通販 - Yahoo!ショッピング',
+          url: 'https://store.shopping.yahoo.co.jp/e-cost/co48473.html',
+          description: '商品情報: JAN/ISBNコード: 4904046078015'
+        }
+      ]
+    }
+  }, '4904046078015');
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].name, '桃姫 とろこく桃たっぷり梅酒 2L');
+});
+
 test('aeon hokkaido detail page gives name, tax-included price and photo', () => {
   const html = `
     <link rel="canonical" href="https://ec.aeon-hokkaido.jp/rakutaku/item/detail.aspx?tcd=6336&amp;no=4901990378888" />
