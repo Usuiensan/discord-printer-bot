@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildResult, classifyJanCode, decodeInstoreCode, extractPackCount, formatJanReply, lookupJan, parseJanCode, parsePmdaHtml, parseYahooHits, summarizePrices } from '../src/janLookup.js';
+import { buildResult, classifyJanCode, decodeInstoreCode, extractPackCount, formatJanReply, lookupJan, parseBraveResults, parseJanCode, parsePmdaHtml, parseYahooHits, summarizePrices } from '../src/janLookup.js';
 
 test('extracts pack counts from case-sale names', () => {
   assert.equal(extractPackCount('大塚製薬 ポカリスエット 300ml ペットボトル 24本 1ケース'), 24);
@@ -168,4 +168,18 @@ test('prescription drug GTIN-14 resolves through PMDA', async () => {
   assert.equal(result.name, 'アスパラ配合錠');
   assert.equal(result.source, 'PMDA医薬品情報');
   assert.match(result.genericName, /アスパラギン酸マグネシウム/);
+});
+
+test('scanner output 01+GTIN-14 without parentheses parses', () => {
+  assert.deepEqual(parseJanCode('0104987497303202'), { jan: '04987497303202', checkDigitOk: true });
+  assert.deepEqual(parseJanCode('01049874973032021727033110ABC'), { jan: '04987497303202', checkDigitOk: true });
+});
+
+test('foreign-language Brave title is not adopted for a Japanese JAN', () => {
+  const json = { web: { results: [{
+    title: 'DOUTOR COFFEE Őrölt Kávé filterben Csepegtetett ...',
+    url: 'https://wholegoods.hu/bg/spd/4932707234944/DOUTOR-COFFEE',
+    description: ''
+  }] } };
+  assert.deepEqual(parseBraveResults(json, '4932707234944'), []);
 });
