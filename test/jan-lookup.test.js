@@ -52,7 +52,7 @@ test('summarizes prices from single items only when available', () => {
     { name: 'ポカリスエット 500ml×24本', price: 3400 },
     { name: 'ポカリスエット 500ml ケース', price: 3300 }
   ]);
-  assert.deepEqual(summary, { median: 160, min: 150, max: 170, count: 2, singleOnly: true, packCount: 1, unitPrice: null });
+  assert.deepEqual(summary, { median: 160, min: 150, max: 170, count: 2, singleOnly: true, packCount: 1, packUnit: '本', unitPrice: null });
 });
 
 test('parses Yahoo hits and verifies janCode', () => {

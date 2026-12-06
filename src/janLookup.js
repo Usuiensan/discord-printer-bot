@@ -320,14 +320,18 @@ const compact = cleaned.replace(/ /g, '');
 return toFullWidth(compact);
 }
 
-export function extractPackCount(name) {
+export function extractPackInfo(name) {
 const normalized = String(name?? '').normalize('NFKC');
-let max = 1;
-for (const match of normalized.matchAll(/(\d+)\s*(?:本|個|袋|缶|枚|パック|箱|食|錠|粒|包|組)/g)) {
+let best = { count: 1, unit: '本' };
+for (const match of normalized.matchAll(/(\d+)\s*(本|缶|袋|箱|パック|食)/g)) {
 const count = Number(match[1]);
-if (Number.isFinite(count) && count > max) max = count;
+if (Number.isFinite(count) && count > best.count) best = { count, unit: match[2] };
 }
-return max;
+return best;
+}
+
+export function extractPackCount(name) {
+return extractPackInfo(name).count;
 }
 
 export function isCaseSaleName(name) {
@@ -353,12 +357,15 @@ max: Math.max(...prices),
 count: singles.length,
 singleOnly: true,
 packCount: 1,
+packUnit: '本',
 unitPrice: null
 };
 }
 const prices = all.map((hit) => hit.price);
-const packCounts = all.map((hit) => extractPackCount(hit.name)).sort((a, b) => a - b);
+const packInfos = all.map((hit) => extractPackInfo(hit.name));
+const packCounts = packInfos.map((info) => info.count).sort((a, b) => a - b);
 const packCount = packCounts[Math.floor(packCounts.length / 2)];
+const packUnit = packInfos.find((info) => info.count === packCount)?.unit || '本';
 const median = medianOf(prices);
 return {
 median,
@@ -367,6 +374,7 @@ max: Math.max(...prices),
 count: all.length,
 singleOnly: false,
 packCount,
+packUnit,
 unitPrice: packCount >= 24? Math.round(median / packCount): null
 };
 }
@@ -703,7 +711,8 @@ if (price.singleOnly) {
 return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' 単品' + price.count + '件の中央値（' + range + '）';
 }
 if (price.unitPrice) {
-return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.packCount + '本ケース' + price.count + '件の中央値（1本あたり約' + price.unitPrice.toLocaleString('ja-JP') + '円）';
+const unit = price.packUnit || '本';
+return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.packCount + unit + 'ケース' + price.count + '件の中央値（1' + unit + 'あたり約' + price.unitPrice.toLocaleString('ja-JP') + '円）';
 }
 return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.count + '件の中央値（' + range + '）';
 }
@@ -778,7 +787,8 @@ const range = price.min.toLocaleString('ja-JP') + '〜' + price.max.toLocaleStri
 if (price.singleOnly) {
 lines.push('小売価格：約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' 単品' + price.count + '件の中央値（' + range + '）');
 } else if (price.unitPrice) {
-lines.push('小売価格：約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.packCount + '本ケース' + price.count + '件の中央値（1本あたり約' + price.unitPrice.toLocaleString('ja-JP') + '円）');
+const unit = price.packUnit || '本';
+lines.push('小売価格：約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.packCount + unit + 'ケース' + price.count + '件の中央値（1' + unit + 'あたり約' + price.unitPrice.toLocaleString('ja-JP') + '円）');
 } else {
 lines.push('小売価格：約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.count + '件の中央値（' + range + '）');
 }
