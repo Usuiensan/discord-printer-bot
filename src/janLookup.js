@@ -352,6 +352,10 @@ return cleaned.replace(/ /g, '');
 export function extractPackInfo(name) {
 const normalized = String(name?? '').normalize('NFKC');
 let best = { count: 1, unit: '本' };
+for (const match of normalized.matchAll(/(\d+)\s*(本|缶|袋|箱|パック|食)\s*(?:パック|入り?)?\s*[×xX]\s*(\d+)(?!\s*(?:ml|mL|g|kg|L))/g)) {
+const count = Number(match[1]) * Number(match[3]);
+if (Number.isFinite(count) && count > best.count) best = { count, unit: match[2] };
+}
 const patterns = [
 /[×xX]\s*(\d+)\s*(本|缶|袋|箱|パック|食|個)/g,
 /(\d+)\s*(本|缶|袋|箱|パック|食)/g,
@@ -405,7 +409,11 @@ const group = groups.get(packInfo.count) || { packInfo, hits: [] };
 group.hits.push(hit);
 groups.set(packInfo.count, group);
 }
-const dominant = [...groups.values()].sort((a, b) =>
+const bySize = [...groups.values()].sort((a, b) => a.packInfo.count - b.packInfo.count);
+const smallest = bySize[0];
+const dominant = (smallest.hits.length >= 2 || smallest.hits.some((hit) => /パック/.test(hit.name)))
+? smallest
+: [...groups.values()].sort((a, b) =>
 b.hits.length - a.hits.length || b.packInfo.count - a.packInfo.count)[0];
 const prices = dominant.hits.map((hit) => hit.price);
 const packCount = dominant.packInfo.count;
