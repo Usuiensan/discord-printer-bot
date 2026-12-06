@@ -122,8 +122,9 @@ test('content quantities like tablets are not pack counts', () => {
 });
 
 test('24-digit discount code decodes date and embedded in-store price', () => {
-  // Label photo: printed as "1206 3896715 2710018801688", original
-  // price 168 yen, 20% off to 134 yen. The rate is not in the digits.
+  // Aeon Hokkaido label: "1206 3896715 2710018801688" = discount
+  // date 12/06, type code 3896715 (20% off base price), original
+  // in-store code for bread at 168 yen, discounted to 134 yen.
   const code = '120638967152710018801688';
   assert.deepEqual(parseJanCode(code), { jan: code, checkDigitOk: true });
   assert.equal(classifyJanCode(code).kind, '値引きコード（24桁）');
@@ -131,8 +132,9 @@ test('24-digit discount code decodes date and embedded in-store price', () => {
     isDiscountLabel: true,
     baseJan: '2710018801688',
     basePrice: 168,
-    discountRate: null,
-    finalPrice: null,
-    discountDate: '12/06'
+    discountRate: 20,
+    finalPrice: 134,
+    discountDate: '12/06',
+    discountTypeCode: '3896715'
   });
 });
