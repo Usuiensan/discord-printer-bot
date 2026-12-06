@@ -24,6 +24,7 @@ small{color:#666} table{width:100%;border-collapse:collapse;font-size:14px}td,th
 <div class="row"><div><label>種別</label><select id="type"></select></div>
 <div><label>プール</label><select id="pool"></select></div></div>
 <label>金額（円）</label><input id="amount" type="number" inputmode="numeric" min="1">
+<label>店名・どこで</label><input id="store" placeholder="例：マックスバリュ伊東店">
 <label>内容</label><input id="content" placeholder="例：BBQ食材、コンビニ氷">
 <label>備考</label><input id="note">
 
@@ -39,6 +40,10 @@ small{color:#666} table{width:100%;border-collapse:collapse;font-size:14px}td,th
 <input id="photo" type="file" accept="image/*" capture="environment">
 <div id="ocrMsg"></div></div>
 
+<div class="card"><b>レシート風テキスト（Discord貼付用）</b>
+<textarea id="receiptText" rows="12" readonly></textarea>
+<button class="sub" id="genText">テキスト生成</button>
+<button id="copyText">コピーする</button></div>
 <button id="submit">登録する（登録票を印刷）</button>
 <div id="msg"></div>
 <div class="card"><b>集計</b><div id="summary"></div>
@@ -140,7 +145,7 @@ $('photo').onchange=async()=>{
     }
     if(!total){const nums=[...text.replaceAll(',','').matchAll(/[¥￥](\d{2,7})/g)].map(m=>Number(m[1]));
       if(nums.length)total=Math.max(...nums);}
-    if(store&&!$('content').value)$('content').value=store.slice(0,40);
+    if(store&&!$('store').value)$('store').value=store.slice(0,40); window._ocrLines=lines;
     if(total)$('amount').value=total;
     $('ocrMsg').textContent=`OCR結果: 店名=${store||'不明'} 合計=${total?total.toLocaleString()+'円':'不明'}（要確認）`;
   }catch(e){$('ocrMsg').textContent='OCR失敗（写真は添付されます）: '+e.message;}
@@ -171,6 +176,20 @@ async function refresh(){
      <button class="sub" style="width:auto;padding:2px 8px;margin:0" onclick="reprint(${e.id})">再印刷</button></div>`).join('');
 }
 window.reprint=async(id)=>{await api('/api/reprint',{method:'POST',body:JSON.stringify({entryId:id})});alert('再印刷をキューへ入れました');};
+function buildReceiptText(){
+  const now=new Date().toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'});
+  const lines=['```','立替登録',`立替者：${$('name').value}`,`プール：${$('pool').value}`,
+    $('store').value?`店名：${$('store').value}`:null,`日時：${now}`,'----------------'].filter(Boolean);
+  for(const i of items)lines.push(`${i.name} x${i.qty} ${(i.qty*i.amount).toLocaleString()}円`);
+  if(!items.length&&$('content').value)lines.push($('content').value);
+  lines.push('----------------',`合計：${Number($('amount').value||0).toLocaleString()}円`);
+  if($('note').value)lines.push(`備考：${$('note').value}`);
+  lines.push('```');return lines.join('\n');
+}
+$('genText').onclick=()=>{$('receiptText').value=buildReceiptText();};
+$('copyText').onclick=async()=>{if(!$('receiptText').value)$('receiptText').value=buildReceiptText();
+  try{await navigator.clipboard.writeText($('receiptText').value);$('msg').textContent='コピーしました。Discordに貼ってください。';}
+  catch{$('receiptText').select();document.execCommand('copy');$('msg').textContent='コピーしました。';}};
 $('reload').onclick=refresh;
 $('csv').onclick=async()=>{const r=await api('/api/export.csv');const blob=await r.blob();
   const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='izu-ledger.csv';a.click();};
