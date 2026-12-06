@@ -559,7 +559,7 @@ function validRetailPrice(value) {
   return Number.isFinite(price) && price >= 10 && price <= 1000000 ? Math.round(price) : null;
 }
 export function extractExplicitUnitPrice(text) {
-  const normalized = String(text ?? '').normalize('NFKC').replace(/,/g, '');
+  const normalized = String(text ?? '').replace(/&yen;/g, '¥').normalize('NFKC').replace(/,/g, '');
   const patterns = [
     /(?:¥|￥)\s*(\d+)\s*\/\s*1\s*(?:個|本|袋|枚|箱|パック|セット)?/,
     /(\d+)\s*円\s*\/\s*1?\s*(?:個|本|袋|枚|箱|パック)/,
@@ -585,7 +585,7 @@ export function extractSnippetPrice(text) {
 function decodeHtmlEntities(text) {
   return String(text ?? '')
     .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&nbsp;/g, ' ')
+    .replace(/&yen;/g, '¥').replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&nbsp;/g, ' ')
     .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)));
 }
 function htmlToText(html) {
@@ -710,7 +710,7 @@ export function parseAskulProductHtml(html, jan, url) {
   name = name.split(/\s*[-–—]\s*アスクル/)[0].replace(/\s+/g, ' ').trim();
   if (!name) return [];
   const salesUnit = text.match(/販売単位\s*[:：]?\s*([^\s]+(?:（[^）]+）)?)/)?.[1] ?? '';
-  const lotMatch = salesUnit.match(/1(?:箱|ケース)\s*[（(]\s*(\d+)\s*(?:本|個|袋|枚)入/);
+  const lotMatch = (salesUnit + ' ' + name).match(/1(?:箱|ケース|セット)\s*[（(]\s*(\d+)\s*(?:本|個|袋|枚)入/);
   let price = extractExplicitUnitPrice(text);
   if (!price && !(lotMatch && Number(lotMatch[1]) > 1)) price = extractPageUnitPrice(html, jan);
   return [{
@@ -1433,7 +1433,7 @@ if (!result?.price && jan.length === 13 && (options.retailEnabled ?? false)) {
     try { return { source, hits: await fetcher(jan, fetchTextFn) }; }
     catch { retailTransientError = true; return { source, hits: [] }; }
   }));
-  const priced = settled.find((entry) => entry.hits.some((hit) => hit.price));
+  const priced = settled.find((entry) => entry.hits.some((hit) => hit.price && !(isCaseSaleName(hit.name) && extractPackCount(hit.name) >= 6)));
   const identified = settled.find((entry) => entry.hits.length);
   const chosen = priced ?? (!result ? identified : null);
   if (chosen) {

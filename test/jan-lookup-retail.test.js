@@ -15,13 +15,13 @@ const candoHtml = `<html><head>
 <meta property="og:title" content="カットガーゼＳ　１０Ｐ | Can★Doネットショップ">
 <meta property="og:image" content="https://example.jp/gauze.jpg">
 </head><body><h1>カットガーゼＳ　１０Ｐ</h1>
-<p>1セット12個入（¥110 / 1個） ¥1,320(税込)</p>
+<p>1セット12個入（&yen;110 / 1個） &yen;1,320(税込)</p>
 <p>送料 全国一律770円(税込)</p>
 <table><tr><th>JANコード</th><td>4959512504970</td></tr></table>
 </body></html>`;
 
 test('set total is never adopted as the unit price', () => {
-assert.equal(extractSnippetPrice('1セット12個入（¥110 / 1個） ¥1,320(税込)'), 110);
+assert.equal(extractSnippetPrice('1セット12個入（&yen;110 / 1個） &yen;1,320(税込)'), 110);
 assert.equal(extractSnippetPrice('1セット12個入 ¥1,320(税込)'), null);
 assert.equal(extractPageUnitPrice(candoHtml, '4959512504970'), 110);
 const hits = parseBraveResults({ web: { results: [{
@@ -93,4 +93,10 @@ assert.equal(result.source, 'キャンドゥ');
 assert.equal(result.price.median, 110);
 assert.equal(cache[jan].price.median, 110);
 assert.equal(cache[jan].lookupVersion, 2);
+});
+
+test('askul set sales unit does not adopt the set total', () => {
+  const html = `<html><head><title>カットガーゼS 10P 1セット(12個入) - アスクル</title></head><body>
+    <p>JANコード：4959512504970 販売単位：1セット(12個入) 価格 ￥1,476（税込）</p></body></html>`;
+  assert.equal(parseAskulProductHtml(html, '4959512504970', 'https://www.askul.co.jp/p/APP2206/')[0].price, null);
 });
