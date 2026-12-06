@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { lookupJan, parseBraveResults } from '../src/janLookup.js';
+import { lookupJan, parseAeonHokkaidoHtml, parseBraveResults } from '../src/janLookup.js';
 
 const braveJson = {
   web: {
@@ -56,12 +56,30 @@ test('brave identifies a product from an exact JAN page even without a price', (
   assert.equal(hits[0].price, null);
 });
 
+test('aeon hokkaido detail page gives name, tax-included price and photo', () => {
+  const html = `
+    <link rel="canonical" href="https://ec.aeon-hokkaido.jp/rakutaku/item/detail.aspx?tcd=6336&amp;no=4901990378888" />
+    <img id="js_detailPhoto" src="https://stprodaeonblob.blob.core.windows.net/rakutaku-item/ItemImage/4901990378888.jpg" />
+    <span id="ContentPlaceHolder1_LblItem">東洋水産　マルちゃん　やきうどん弁当　利尻昆布だし醤油味　１１２ｇ</span>
+    <span id="ContentPlaceHolder1_LblBaika">159</span><span id="ContentPlaceHolder1_LblBaikaDec" class="decimal">.84</span>円`;
+  const hits = parseAeonHokkaidoHtml(html, '4901990378888', 'https://example.jp/item');
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].name, '東洋水産 マルちゃん やきうどん弁当 利尻昆布だし醤油味 １１２ｇ');
+  assert.equal(hits[0].price, 160);
+  assert.match(hits[0].imageUrl, /4901990378888\.jpg$/);
+  assert.deepEqual(parseAeonHokkaidoHtml('<html>店舗トップ</html>', '4901990378888', 'https://example.jp/'), []);
+});
+
 test('all sources are queried in parallel and brave wins when yahoo and rakuten miss', async () => {
   const called = [];
   const result = await lookupJan('4902777238333', {
     yahooAppId: 'y',
     rakutenAppId: 'r',
     braveToken: 'b',
+    fetchTextFn: async (url) => {
+      if (url.includes('aeon-hokkaido')) { called.push('aeon'); return '<html>店舗トップ</html>'; }
+      throw new Error('unexpected url ' + url);
+    },
     fetchJsonFn: async (url) => {
       if (url.includes('yahooapis')) { called.push('yahoo'); return { hits: [] }; }
       if (url.includes('rakuten')) { called.push('rakuten'); return { Items: [] }; }
@@ -70,7 +88,7 @@ test('all sources are queried in parallel and brave wins when yahoo and rakuten 
       throw new Error('unexpected url ' + url);
     }
   });
-  assert.deepEqual(new Set(called), new Set(['yahoo', 'rakuten', 'brave', 'off']));
+  assert.deepEqual(new Set(called), new Set(['yahoo', 'rakuten', 'aeon', 'brave', 'off']));
   assert.equal(result.source, 'Brave検索');
   assert.match(result.name, /果汁グミ/);
 });

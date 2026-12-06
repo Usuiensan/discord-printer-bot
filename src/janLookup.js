@@ -477,6 +477,7 @@ return run;
 // Yahoo! and Rakuten both cap usage at 1 query/second per application ID.
 const waitYahooSlot = createThrottle(1000);
 const waitRakutenSlot = createThrottle(1000);
+const waitAeonSlot = createThrottle(1000);
 
 async function fetchJson(url, timeoutMs = 8000) {
 const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs)});
@@ -580,6 +581,37 @@ url.searchParams.set('keyword', jan);
 url.searchParams.set('hits', '30');
 const json = await fetchJsonFn(url.toString());
 return parseRakutenHits(json, jan);
+}
+
+// Aeon Hokkaido net supermarket (ネットで楽宅便): the item detail page is
+// addressed directly by JAN (no=<jan>) for a fixed store (tcd=6336), and
+// carries the product name, tax-included price and photo.
+export function parseAeonHokkaidoHtml(html, jan, url) {
+const text = String(html ?? '');
+if (!text.includes('no=' + jan) && !text.includes('/' + jan + '.jpg')) return [];
+const name = text.match(/id="ContentPlaceHolder1_LblItem"[^>]*>([^<]+)/)?.[1]
+?.replace(/&amp;/g, '&').replace(/[\s　]+/g, ' ').trim();
+if (!name) return [];
+const priceWhole = text.match(/id="ContentPlaceHolder1_LblBaika"[^>]*>([0-9,]+)/)?.[1];
+const priceDecimal = text.match(/id="ContentPlaceHolder1_LblBaikaDec"[^>]*>(\.[0-9]+)/)?.[1] ?? '';
+const price = priceWhole ? Math.round(Number(priceWhole.replace(/,/g, '') + priceDecimal)) : null;
+const imageUrl = text.match(/<img[^>]+id="js_detailPhoto"[^>]+src="([^"]+)"/i)?.[1] ?? '';
+return [{
+name,
+price: Number.isFinite(price) && price > 0 ? price : null,
+brand: '',
+productBrand: '',
+imageUrl: /NoImage/i.test(imageUrl) ? '' : imageUrl,
+url
+}];
+}
+
+export async function fetchAeonHokkaidoJan(jan, fetchTextFn = null) {
+if (jan.length !== 8 && jan.length !== 13) return [];
+await waitAeonSlot();
+const url = 'https://ec.aeon-hokkaido.jp/rakutaku/item/detail.aspx?tcd=6336&no=' + jan;
+const html = fetchTextFn ? await fetchTextFn(url) : await fetchText(url);
+return parseAeonHokkaidoHtml(html, jan, url);
 }
 
 // Fallback maker guess: many Japanese product names start with the maker
@@ -761,7 +793,7 @@ return run;
 
 async function fetchText(url) {
 const response = await fetch(url, {
-headers: { Accept: 'application/xml, text/xml, */*', 'User-Agent': 'discord-printer-bot-jan/1.0 (personal use)' },
+headers: { Accept: 'text/html, application/xhtml+xml, application/xml, */*', 'User-Agent': 'discord-printer-bot-jan/1.0 (personal use)' },
 signal: AbortSignal.timeout(10000)
 });
 if (!response.ok) throw new Error('HTTP ' + response.status + ' for ' + url);
@@ -1003,6 +1035,7 @@ export async function fetchGeminiJan(jan, apiKey, options = {}) {
 
 export async function lookupJan(jan, options = {}) {
 const { yahooAppId = '', rakutenAppId = '', braveToken = '', geminiApiKey = '', geminiModel = 'gemini-3.5-flash-lite', upcItemDbEnabled = true, upcItemDbMinIntervalMs = 10000, cache = null, fetchJsonFn, fetchTextFn, fetchGeminiFn } = options;
+const aeonEnabled = options.aeonEnabled ?? Boolean(fetchTextFn);
 if (cache && cache[jan]) {
   if (String(cache[jan].source ?? '').startsWith('Gemini')) delete cache[jan];
   else return {...cache[jan], fromCache: true};
@@ -1028,17 +1061,19 @@ result = buildResult(jan, ndlHits, '国立国会図書館');
 }
 if (!result) {
 // All product sources run in parallel; the winner is picked by the
-// established priority Yahoo > Rakuten > Brave > Open Food Facts, with
-// UPCitemdb as the overseas-only last product source.
-const [yahooHits, rakutenHits, braveHits, offHits, upcHits] = await Promise.all([
+// established priority Yahoo > Rakuten > Aeon > Brave > Open Food Facts,
+// with UPCitemdb as the overseas-only last product source.
+const [yahooHits, rakutenHits, aeonHits, braveHits, offHits, upcHits] = await Promise.all([
 yahooAppId ? fetchYahooJan(jan, yahooAppId, fetchJsonFn).catch(() => []) : [],
 rakutenAppId ? fetchRakutenJan(jan, rakutenAppId, fetchJsonFn).catch(() => []) : [],
+aeonEnabled ? fetchAeonHokkaidoJan(jan, fetchTextFn).catch(() => []) : [],
 braveToken ? fetchBraveJan(jan, braveToken, fetchJsonFn).catch(() => []) : [],
 fetchOpenFactsJan(jan, fetchJsonFn).catch(() => []),
 upcItemDbEnabled && isOverseasEan(jan) ? fetchUpcItemDbJan(jan, fetchJsonFn, upcItemDbMinIntervalMs).catch(() => []) : []
 ]);
 result = buildResult(jan, yahooHits, 'Yahoo!ショッピング')
 ?? buildResult(jan, rakutenHits, '楽天市場')
+?? buildResult(jan, aeonHits, 'イオンネットスーパー')
 ?? buildResult(jan, braveHits, 'Brave検索')
 ?? buildResult(jan, offHits, 'Open Food Facts')
 ?? buildResult(jan, upcHits, 'UPCitemdb');
