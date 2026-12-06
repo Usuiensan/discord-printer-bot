@@ -499,7 +499,8 @@ const results = Array.isArray(json?.web?.results) ? json.web.results : [];
 const blockedHost = (url) => {
 try {
 const host = new URL(url).hostname;
-return host.endsWith('.go.jp') || host === 'go.jp' || /file-download/.test(url);
+return host.endsWith('.go.jp') || host === 'go.jp' || host === 'monolog.r-n-i.jp' ||
+host === 'barcode.xyz' || host.endsWith('.barcode.xyz') || /file-download/.test(url);
 } catch {
 return true;
 }
@@ -509,34 +510,56 @@ const storePrefixes = [
 '楽天市場', 'Yahoo!ショッピング', 'Amazon.co.jp', 'ヨドバシ.com', 'ビックカメラ.com',
 'セブンネットショッピング', 'LOHACO', 'アスクル', 'イトーヨーカドーネットスーパー'
 ];
-for (const result of results) {
+const candidates = [];
+for (const [index, result] of results.entries()) {
 const url = String(result.url ?? '');
 if (!url || blockedHost(url)) continue;
-const rawTitle = String(result.title ?? '');
-const text = rawTitle + ' ' + String(result.description ?? '');
-if (!text.includes(jan)) continue;
-const priceMatch = text.match(/([0-9][0-9,]*)\s*円/);
-if (!priceMatch) continue;
-const price = Number(priceMatch[1].replace(/,/g, ''));
-if (!Number.isFinite(price) || price < 10 || price > 1000000) continue;
-let name = rawTitle
-.split(/\s*[|｜]\s*/)[0]
+const rawTitle = String(result.title ?? '').replace(/<[^>]+>/g, '');
+const description = String(result.description ?? '').replace(/<[^>]+>/g, '');
+const text = rawTitle + ' ' + description;
+const exactInText = text.includes(jan);
+const exactInUrl = url.includes(jan);
+if (!exactInText && !exactInUrl) continue;
+const priceMatch = text.match(/([0-9][0-9,]*)\s*円/) || text.match(/[¥￥]\s*([0-9][0-9,]*)/);
+let price = priceMatch ? Number(priceMatch[1].replace(/,/g, '')) : null;
+if (!Number.isFinite(price) || price < 10 || price > 1000000) price = null;
+const titleParts = rawTitle.split(/\s*[|｜]\s*/).filter(Boolean);
+let name = (titleParts[0] ?? '')
 .replace(/\s*[-–—]\s*(楽天市場|Yahoo!ショッピング|Amazon|ヨドバシ\.com|ビックカメラ\.com).*$/i, '')
+.replace(/^【[^】]*】\s*/g, '')
 .trim();
 for (const prefix of storePrefixes) {
 if (name.startsWith(prefix)) name = name.slice(prefix.length).trim();
 }
-if (!name) continue;
-return [{
+if (!name || name.length < 3) continue;
+let brand = '';
+for (const part of titleParts.slice(1)) {
+const company = part.replace(/^(商品情報|製品情報)\s*[-–—]\s*/, '').trim();
+if (/(株式会社|有限会社|合同会社)$/.test(company)) {
+brand = company;
+break;
+}
+}
+let score = (exactInText ? 30 : 0) + (exactInUrl ? 20 : 0) + (price ? 10 : 0) - index;
+if (/商品情報|製品情報/.test(rawTitle)) score += 15;
+if (brand) score += 10;
+if (/(新発売|お知らせ|プレスリリース|口コミ|レビュー|評判|ブログ|特売)/.test(rawTitle)) score -= 25;
+if (/(ケース|まとめ買い|業務用)/.test(name) || /[×xX]\s*\d+/.test(name)) score -= 8;
+if (/^(イオン北海道|ネットで楽宅便)/.test(name)) score -= 30;
+candidates.push({
+score,
+hit: {
 name,
 price,
-brand: '',
+brand,
 productBrand: '',
 imageUrl: String(result.thumbnail?.src ?? ''),
 url
-}];
 }
-return [];
+});
+}
+candidates.sort((a, b) => b.score - a.score);
+return candidates.length ? [candidates[0].hit] : [];
 }
 
 export async function fetchBraveJan(jan, token, fetchJsonFn = null) {

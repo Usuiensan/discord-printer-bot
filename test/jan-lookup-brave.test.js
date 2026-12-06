@@ -28,6 +28,34 @@ test('parses brave results into a product hit', () => {
   assert.equal(hits[0].imageUrl, 'https://example.jp/gummy.jpg');
 });
 
+test('brave identifies a product from an exact JAN page even without a price', () => {
+  const hits = parseBraveResults({
+    web: {
+      results: [
+        {
+          title: '「やきうどん弁当 利尻昆布だし醤油味 」「やきそば弁当 森町名物いかめし味」新発売のお知らせ | 東洋水産株式会社',
+          url: 'https://www.maruchan.co.jp/news_topics/entry/2024/08/post_20210912.html',
+          description: 'JANコード · 4901990378888 · 4901990378901'
+        },
+        {
+          title: 'マルちゃん 焼うどん弁当利尻昆布だし醤油 112g（東洋水産）の口コミ・レビュー・評判 | ものログ',
+          url: 'https://monolog.r-n-i.jp/item/4901990378888',
+          description: '最安￥85〜最高￥208'
+        },
+        {
+          title: 'やきうどん弁当 利尻昆布だし醤油味 | 商品情報 - 東洋水産株式会社',
+          url: 'https://www.maruchan.co.jp/products/search/yakiudonbento_rishirikonbu.html',
+          description: '発売日: 2024年09月09日 · JANコード: 4901990378888 · 販売エリア: 北海道'
+        }
+      ]
+    }
+  }, '4901990378888');
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].name, 'やきうどん弁当 利尻昆布だし醤油味');
+  assert.equal(hits[0].brand, '東洋水産株式会社');
+  assert.equal(hits[0].price, null);
+});
+
 test('all sources are queried in parallel and brave wins when yahoo and rakuten miss', async () => {
   const called = [];
   const result = await lookupJan('4902777238333', {
