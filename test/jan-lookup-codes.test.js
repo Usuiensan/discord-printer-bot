@@ -215,7 +215,7 @@ test('26-digit Beisia markdown code decodes', async () => {
   // Synthetic from the report layout (no real sample yet):
   // in-store 2710018801688 + expiry 12/08 18h + flag 01 + price 0134 + CD 3
   const code = '27100188016881208180101343';
-  assert.equal(classifyJanCode(code).kind, '見切りコード（ベイシア方式・26桁）');
+  assert.equal(classifyJanCode(code).kind, '見切りコード（26桁）');
   assert.equal(parseJanCode(code).checkDigitOk, true);
   const decoded = decodeInstoreCode(code);
   assert.equal(decoded.baseJan, '2710018801688');
