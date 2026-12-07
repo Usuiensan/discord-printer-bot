@@ -1003,7 +1003,10 @@ const brandCounts = new Map();
 for (const hit of hits) {
 if (hit.brand) brandCounts.set(hit.brand, (brandCounts.get(hit.brand) ?? 0) + 1);
 }
-const brand = [...brandCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? '';
+const topBrand = [...brandCounts.entries()].sort((a, b) => b[1] - a[1])[0];
+// A lone brand among many listings is likely a misregistration
+// (1 of 30 Meta Quest listings said FUJIFILM); fall back to the name.
+const brand = topBrand && !(hits.length >= 5 && topBrand[1] === 1) ? topBrand[0] : '';
 const productBrand = hits.find((hit) => hit.productBrand)?.productBrand?? '';
 const representative = [...hits].sort((a, b) => {
 const aCase = isCaseSaleName(a.name)? 1: 0;
