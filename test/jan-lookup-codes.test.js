@@ -170,6 +170,14 @@ test('92-form Code 128 discount label decodes kind, value and base JAN', async (
   assert.equal(isValidGs1CheckDigit('922900001002844233027851'), true);
   assert.equal(isValidGs1CheckDigit('922800002027100188016881'), true);
   assert.equal(parseJanCode('922800002027100188016881').checkDigitOk, true);
+  // Keyboard-emulator readers may drop the final check digit; it is
+  // restored when the rest validates (92-form, 20-digit discount,
+  // Aeon printed form).
+  assert.equal(parseJanCode('92290000100284423302785').jan, '922900001002844233027851');
+  assert.equal(parseJanCode('92290000100284423302785').checkDigitOk, true);
+  assert.equal(decodeInstoreCode(parseJanCode('92280000202710018801688').jan).finalPrice, 134);
+  assert.equal(parseJanCode('0250215102482300050').jan, '02502151024823000504');
+  assert.equal(parseJanCode('12063896715271001880168').jan, '120638967152710018801688');
   // Second real label: 92 + 2 + 8 + 000020 (20%) + 2710018801688 (168 yen) + 1.
   // The same label's human-readable print is a different expression:
   // "1206 3896715 2710018801688" (date + discount type code + base JAN).
