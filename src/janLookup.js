@@ -1420,7 +1420,8 @@ export function mergeSourceResults(jan, sourceEntries, options = {}) {
     const retailPoints = retailSingleEntries.flatMap((e) => e.hits);
     const mallPoints = mallNewSingleEntries.map((e) => {
       const prices = e.hits.map((h) => h.price).sort((a, b) => a - b);
-      const median = prices[Math.floor(prices.length / 2)];
+      const mid = Math.floor(prices.length / 2);
+      const median = prices.length % 2 ? prices[mid] : (prices[mid - 1] + prices[mid]) / 2;
       return { ...e.hits[0], price: median };
     });
     const both = retailPoints.length > 0 && mallPoints.length > 0;
