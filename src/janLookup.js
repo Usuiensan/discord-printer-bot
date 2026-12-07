@@ -256,7 +256,7 @@ if ((code.length === 22 || code.length === 24) && code.startsWith('92')) {
 return { kind: '値引きコード（92形式・Code 128）', detail: '区分2（割引）は実物確認済み。区分1・3の解釈は推定です。' };
 }
 if (code.length === 26) {
-return { kind: '見切りコード（26桁・Code 128）', detail: 'GS1データバー報告書のB社形式（インストア13桁＋消費期限月日・時刻＋見切りフラグ＋見切り価格＋C/D）。実物未確認です。' };
+return { kind: '見切りコード（ベイシア方式・26桁）', detail: 'インストア13桁＋消費期限月日・時刻＋見切りフラグ＋見切り価格＋C/D。実物未確認です。' };
 }
 if (code.length === 24) {
 const tail = classifyJanCode(code.slice(11));
@@ -378,7 +378,7 @@ const isGs1Discount = (code.length === 22 || code.length === 24) && code.startsW
 const checkTarget = isGs1Discount ? code.slice(-14, -1) : code.length === 20 || code.length === 26 ? code.slice(0, 13) : code.length === 24 ? code.slice(11) : code;
 if ((code.length === 12 || code.length === 13 || code.length === 20 || code.length === 22 || code.length === 24 || code.length === 26) && !isValidJanCheckDigit(checkTarget)) return null;
 if (code.length === 26) {
-// GS1 DataBar report, company B fresh-food Code 128: in-store 13 +
+// Beisia markdown Code 128 (GS1 DataBar report company B): in-store 13 +
 // expiry month 2 + day 2 + expiry hour 2 + markdown flag 2 +
 // markdown price 4 + modulus-10 check digit. No real sample yet.
 const baseJan = code.slice(0, 13);
