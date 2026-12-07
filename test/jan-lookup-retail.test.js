@@ -93,7 +93,7 @@ throw new Error('HTTP 404 for test');
 assert.equal(result.source, 'キャンドゥ');
 assert.equal(result.price.median, 110);
 assert.equal(cache[jan].price.median, 110);
-assert.equal(cache[jan].lookupVersion, 3);
+assert.equal(cache[jan].lookupVersion, 4);
 });
 
 test('askul set sales unit does not adopt the set total', () => {

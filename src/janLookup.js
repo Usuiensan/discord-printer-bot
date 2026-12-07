@@ -426,6 +426,83 @@ export function isCaseSaleName(name) {
 return CASE_SALE_PATTERN.test(String(name?? '')) || extractPackCount(name) >= 6;
 }
 
+const USED_ITEM_PATTERN = /(?:中古|\bUSED\b|ジャンク|再生品|リファービッシュ|訳あり中古)/i;
+
+export function isUsedItemName(name) {
+return USED_ITEM_PATTERN.test(String(name ?? ''));
+}
+
+export function isUsedHit(hit) {
+if (!hit) return false;
+if (hit.isUsed === true) return true;
+if (String(hit.condition ?? '').toLowerCase() === 'used') return true;
+return isUsedItemName(hit.name);
+}
+
+// Infer Japanese consumption tax rate (8% reduced vs 10% standard) only when
+// an unambiguous pair of tax-excluded and tax-included prices is observed.
+export function inferTaxRateFromPair(priceExclTax, priceInclTax) {
+const excl = Number(priceExclTax);
+const incl = Number(priceInclTax);
+if (!Number.isFinite(excl) || !Number.isFinite(incl) || excl <= 0 || incl <= excl) return null;
+const calc8 = [Math.floor(excl * 1.08), Math.round(excl * 1.08), Math.ceil(excl * 1.08)];
+const calc10 = [Math.floor(excl * 1.10), Math.round(excl * 1.10), Math.ceil(excl * 1.10)];
+const match8 = calc8.includes(incl);
+const match10 = calc10.includes(incl);
+if (match8 && !match10) return 8;
+if (match10 && !match8) return 10;
+return null;
+}
+
+// 100-yen shops price items in clean 100-yen (or 150-yen) tax-excluded steps,
+// so tax-included amounts like 108/216/324 vs 110/220/330 uniquely reveal tax.
+export function infer100YenShopTaxInfo(priceInclTax) {
+const incl = Number(priceInclTax);
+if (!Number.isFinite(incl) || incl <= 0 || incl > 2200) return { taxRate: null, priceExclTax: null };
+if (incl % 108 === 0) return { taxRate: 8, priceExclTax: (incl / 108) * 100 };
+if (incl % 110 === 0) return { taxRate: 10, priceExclTax: (incl / 110) * 100 };
+if (incl === 162) return { taxRate: 8, priceExclTax: 150 };
+if (incl === 165) return { taxRate: 10, priceExclTax: 150 };
+return { taxRate: null, priceExclTax: null };
+}
+
+export function extractPageTaxInfo(html, priceInclTax = null) {
+const text = htmlToText(html).normalize('NFKC');
+let priceExclTax = null;
+const exclPatterns = [
+/(?:本体価格|税抜価格|税別価格|税抜|税別)\s*[:：]?\s*(?:¥|￥)?\s*([0-9,]+)\s*円?/,
+/(?:¥|￥)?\s*([0-9,]+)\s*円\s*[（(]\s*(?:税抜|税別|本体)\s*[）)]/
+];
+for (const pattern of exclPatterns) {
+const match = text.match(pattern);
+if (match) {
+const candidate = validRetailPrice(match[1].replace(/,/g, ''));
+if (candidate && (!priceInclTax || candidate < priceInclTax)) {
+priceExclTax = candidate;
+break;
+}
+}
+}
+let taxRate = null;
+if (priceExclTax && priceInclTax) {
+taxRate = inferTaxRateFromPair(priceExclTax, priceInclTax);
+}
+if (!taxRate) {
+const has8 = /(?:軽減税率対象|消費税\s*[:：]?\s*8%|税率\s*[:：]?\s*8%|税込\s*[（(]\s*8%\s*[）)]|8%\s*税込)/.test(text);
+const has10 = /(?:消費税\s*[:：]?\s*10%|税率\s*[:：]?\s*10%|税込\s*[（(]\s*10%\s*[）)]|10%\s*税込)/.test(text);
+if (has8 && !has10) taxRate = 8;
+else if (has10 && !has8) taxRate = 10;
+}
+if (taxRate && !priceExclTax && Number.isFinite(priceInclTax) && priceInclTax > 0) {
+priceExclTax = Math.round(priceInclTax / (1 + taxRate / 100));
+}
+return { taxRate, priceExclTax };
+}
+
+function roundTo10Yen(value) {
+return Math.round(value / 10) * 10;
+}
+
 function medianOf(values) {
 const sorted = [...values].sort((a, b) => a - b);
 const mid = Math.floor(sorted.length / 2);
@@ -482,11 +559,15 @@ const parents = (Array.isArray(hit.parentBrands)? hit.parentBrands: [])
 .map((entry) => String(entry?.name?? ''))
 .filter((name) => name && name!== 'ブランド');
 const maker = parents.length > 0? parents[parents.length - 1]: String(hit.brand?.name?? '');
+const name = String(hit.name?? '');
+const condition = String(hit.condition ?? '');
 return {
-name: String(hit.name?? ''),
+name,
 price: Number(hit.price),
 brand: maker,
 productBrand: String(hit.brand?.name ?? ''),
+condition,
+isUsed: condition.toLowerCase() === 'used' || isUsedItemName(name),
 imageUrl: String(hit.image?.medium ?? hit.image?.small ?? ''),
 url: String(hit.url ?? '')
 };
@@ -499,14 +580,18 @@ const items = Array.isArray(json?.Items)? json.Items: [];
 return items
 .map((entry) => entry.Item?? entry)
 .filter((item) => String(item.itemCaption?? '').includes(jan) || String(item.itemName?? '').includes(jan))
-.map((item) => ({
-name: String(item.itemName?? ''),
+.map((item) => {
+const name = String(item.itemName?? '');
+return {
+name,
 price: Number(item.itemPrice),
 brand: '',
 productBrand: '',
+isUsed: isUsedItemName(name),
 imageUrl: String(item.mediumImageUrls?.[0]?.imageUrl ?? item.smallImageUrls?.[0]?.imageUrl ?? '').replace('_ex=128x128', '_ex=300x300'),
 url: String(item.itemUrl ?? '')
-}))
+};
+})
 .filter((hit) => hit.name);
 }
 
@@ -663,7 +748,9 @@ export async function enrichBraveHitPrice(hit, jan, fetchTextFn = null) {
   await waitRetailSlots.bravePage();
   const html = await fetchTextLimited(hit.url, fetchTextFn);
   const price = extractPageUnitPrice(html, jan);
-  return price ? { ...hit, price } : hit;
+  if (!price) return hit;
+  const taxInfo = extractPageTaxInfo(html, price);
+  return { ...hit, price, priceExclTax: taxInfo.priceExclTax, taxRate: taxInfo.taxRate };
 }
 export function parseShopifyProductJson(json, jan, url) {
   if (!json || typeof json !== 'object') return [];
@@ -676,9 +763,13 @@ export function parseShopifyProductJson(json, jan, url) {
   // Shopify Ajax product JSON prices are in the currency subunit (sen).
   const price = validRetailPrice(Number(variant.price) / 100);
   const image = String(json.featured_image ?? json.images?.[0] ?? '');
+  const is100YenShop = /daisonet\.com|watts-online\.jp|cando-web\.co\.jp/i.test(String(url ?? ''));
+  const taxInfo = is100YenShop ? infer100YenShopTaxInfo(price) : extractPageTaxInfo(body, price);
   return [{
     name: String(json.title),
     price,
+    priceExclTax: taxInfo.priceExclTax,
+    taxRate: taxInfo.taxRate,
     brand: String(json.vendor ?? ''),
     productBrand: '',
     imageUrl: image.startsWith('//') ? 'https:' + image : image,
@@ -693,9 +784,14 @@ export function parseCanDoHtml(html, jan, url) {
     decodeHtmlEntities(String(html ?? '').match(/<title>([^<]+)<\/title>/i)?.[1] ?? '');
   name = name.split(/[|｜]/)[0].replace(/\s+/g, ' ').trim();
   if (!name) return [];
+  const price = extractPageUnitPrice(html, jan);
+  const pageTax = extractPageTaxInfo(html, price);
+  const shopTax = pageTax.taxRate ? pageTax : infer100YenShopTaxInfo(price);
   return [{
     name,
-    price: extractPageUnitPrice(html, jan),
+    price,
+    priceExclTax: shopTax.priceExclTax,
+    taxRate: shopTax.taxRate,
     brand: 'Can★Do',
     productBrand: '',
     imageUrl: metaContent(html, 'og:image'),
@@ -728,9 +824,12 @@ export function parseAskulProductHtml(html, jan, url) {
   const lotMatch = (salesUnit + ' ' + name).match(/1(?:箱|ケース|セット)\s*[（(]\s*(\d+)\s*(?:本|個|袋|枚)入/);
   let price = extractExplicitUnitPrice(text);
   if (!price && !(lotMatch && Number(lotMatch[1]) > 1)) price = extractPageUnitPrice(html, jan);
+  const taxInfo = price ? extractPageTaxInfo(html, price) : { taxRate: null, priceExclTax: null };
   return [{
     name,
     price,
+    priceExclTax: taxInfo.priceExclTax,
+    taxRate: taxInfo.taxRate,
     brand: '',
     productBrand: '',
     imageUrl: metaContent(html, 'og:image'),
@@ -863,7 +962,8 @@ export function parseOgProductHtml(html, jan, url) {
     text.match(/"price"\s*:\s*"?([0-9,]+)/)?.[1] ||
     text.match(/itemprop="price"[^>]*content="([0-9,]+)"/)?.[1] || '';
   const price = priceRaw ? Math.round(Number(priceRaw.replace(/,/g, ''))) || null : null;
-  return [{ name, price, brand: '', productBrand: '', imageUrl: metaContent(html, 'og:image'), url }];
+  const taxInfo = price ? extractPageTaxInfo(html, price) : { taxRate: null, priceExclTax: null };
+  return [{ name, price, priceExclTax: taxInfo.priceExclTax, taxRate: taxInfo.taxRate, brand: '', productBrand: '', imageUrl: metaContent(html, 'og:image'), url }];
 }
 export async function fetchTsuruhaJan(jan, fetchTextFn = null) {
   if (jan.length !== 13) return [];
@@ -1019,10 +1119,20 @@ if (!name) return [];
 const priceWhole = text.match(/id="ContentPlaceHolder1_LblBaika"[^>]*>([0-9,]+)/)?.[1];
 const priceDecimal = text.match(/id="ContentPlaceHolder1_LblBaikaDec"[^>]*>(\.[0-9]+)/)?.[1] ?? '';
 const price = priceWhole ? Math.round(Number(priceWhole.replace(/,/g, '') + priceDecimal)) : null;
+const validPrice = Number.isFinite(price) && price > 0 ? price : null;
+const hontaiRaw = text.match(/id="ContentPlaceHolder1_LblHontai"[^>]*>([0-9,]+)/)?.[1];
+let taxInfo = validPrice ? extractPageTaxInfo(html, validPrice) : { taxRate: null, priceExclTax: null };
+if (validPrice && hontaiRaw && !taxInfo.taxRate) {
+  const excl = validRetailPrice(hontaiRaw.replace(/,/g, ''));
+  const rate = excl ? inferTaxRateFromPair(excl, validPrice) : null;
+  if (rate) taxInfo = { taxRate: rate, priceExclTax: excl };
+}
 const imageUrl = text.match(/<img[^>]+id="js_detailPhoto"[^>]+src="([^"]+)"/i)?.[1] ?? '';
 return [{
 name,
-price: Number.isFinite(price) && price > 0 ? price : null,
+price: validPrice,
+priceExclTax: taxInfo.priceExclTax,
+taxRate: taxInfo.taxRate,
 brand: '',
 productBrand: '',
 imageUrl: /NoImage/i.test(imageUrl) ? '' : imageUrl,
@@ -1082,33 +1192,321 @@ if (!/^[ァ-ヶー・A-Za-zＡ-Ｚａ-ｚ一-龥＆&]+$/.test(first)) return '';
 return first;
 }
 
+const STORE_BRAND_PATTERN = /^(?:Can★Do|キャンドゥ|DAISO|ダイソー|ダイソーネットストア|ワッツ|ワッツオンライン|Watts|セリア|Seria|アスクル|ASKUL|カインズ|CAINZ|イオン|AEON|西友|SEIYU|サンドラッグ|ツルハ|ツルハドラッグ)$/i;
+
+function isStoreNameBrand(brand) {
+  return STORE_BRAND_PATTERN.test(String(brand ?? '').trim());
+}
+
+function hasJapaneseChars(text) {
+  return /[ぁ-んァ-ヶ一-龥]/.test(String(text ?? ''));
+}
+
+function cleanUsedPrefix(name) {
+  return String(name ?? '')
+    .replace(/^(?:\s*(?:【[^】]*(?:中古|USED|美品|ジャンク|訳あり)[^】]*】|\[[^\]]*(?:中古|USED|美品|ジャンク)[^\]]*\]|\([^)]*(?:中古|USED)[^)]*\)|中古\s*[:：]?))+/gi, '')
+    .trim();
+}
+
+function pickPreferredNameHit(hits) {
+  if (!hits || hits.length === 0) return null;
+  return [...hits].sort((a, b) => {
+    const aCase = isCaseSaleName(a.name) ? 1 : 0;
+    const bCase = isCaseSaleName(b.name) ? 1 : 0;
+    if (aCase !== bCase) return aCase - bCase;
+    return String(a.name ?? '').length - String(b.name ?? '').length;
+  })[0];
+}
+
+function majorityBrandFromHits(hits) {
+  const brandCounts = new Map();
+  for (const hit of hits) {
+    const b = String(hit.brand ?? '').trim();
+    if (b) brandCounts.set(b, (brandCounts.get(b) ?? 0) + 1);
+  }
+  const topBrand = [...brandCounts.entries()].sort((a, b) => b[1] - a[1])[0];
+  return topBrand && (topBrand[1] >= 2 || hits.length <= 2) ? topBrand[0] : '';
+}
+
+function summarizeCluster(targetHits, { singleOnly, packCount, packUnit, source = '', defaultTaxRate = null }) {
+  const prices = targetHits.map((hit) => hit.price);
+  const med = medianOf(prices);
+  const inliers = targetHits.filter((hit) => hit.price >= med * 0.7 && hit.price <= med * 1.3);
+  const cluster = inliers.length > 0 ? inliers : targetHits;
+  const clusterPrices = cluster.map((hit) => hit.price);
+  const min = Math.min(...clusterPrices);
+  const max = Math.max(...clusterPrices);
+  const rawAvg = clusterPrices.reduce((sum, p) => sum + p, 0) / clusterPrices.length;
+  const rounded = clusterPrices.length >= 2 && min !== max;
+  const displayPrice = rounded ? roundTo10Yen(rawAvg) : Math.round(rawAvg);
+
+  // Tax rate: only adopt when backed by explicit evidence (never guess).
+  const taxCounts = new Map();
+  for (const hit of cluster) {
+    if (hit.taxRate === 8 || hit.taxRate === 10) {
+      taxCounts.set(hit.taxRate, (taxCounts.get(hit.taxRate) ?? 0) + 1);
+    }
+  }
+  let taxRate = null;
+  if (taxCounts.size === 1) {
+    taxRate = [...taxCounts.keys()][0];
+  } else if (taxCounts.size > 1) {
+    const sortedTax = [...taxCounts.entries()].sort((a, b) => b[1] - a[1]);
+    if (sortedTax[0][1] > sortedTax[1][1]) taxRate = sortedTax[0][0];
+  } else if (defaultTaxRate === 8 || defaultTaxRate === 10) {
+    taxRate = defaultTaxRate;
+  }
+
+  let priceExclTax = null;
+  if (taxRate) {
+    const exclValues = cluster
+      .map((hit) => hit.priceExclTax)
+      .filter((val) => Number.isFinite(val) && val > 0);
+    if (exclValues.length > 0) {
+      const exclMin = Math.min(...exclValues);
+      const exclMax = Math.max(...exclValues);
+      const exclAvg = exclValues.reduce((sum, p) => sum + p, 0) / exclValues.length;
+      priceExclTax = exclValues.length >= 2 && exclMin !== exclMax ? roundTo10Yen(exclAvg) : Math.round(exclAvg);
+    } else {
+      const rawExcl = displayPrice / (1 + taxRate / 100);
+      priceExclTax = rounded ? roundTo10Yen(rawExcl) : Math.round(rawExcl);
+    }
+  }
+
+  return {
+    median: displayPrice,
+    average: Math.round(rawAvg),
+    rounded,
+    min,
+    max,
+    count: cluster.length,
+    singleOnly,
+    packCount,
+    packUnit,
+    unitPrice: packCount >= 24 ? Math.round(displayPrice / packCount) : null,
+    taxRate,
+    priceExclTax,
+    source
+  };
+}
+
+export function summarizeIntegratedPrices(hits, options = {}) {
+  const { source = '', defaultTaxRate = null, singlesOnly = false } = options;
+  const all = (hits ?? []).filter((hit) => Number.isFinite(hit.price) && hit.price > 0);
+  if (all.length === 0) return null;
+  const singles = all.filter((hit) => !isCaseSaleName(hit.name));
+  if (singles.length >= 1) {
+    return summarizeCluster(singles, { singleOnly: true, packCount: 1, packUnit: '本', source, defaultTaxRate });
+  }
+  if (singlesOnly) return null;
+  const groups = new Map();
+  for (const hit of all) {
+    const packInfo = extractPackInfo(hit.name);
+    const group = groups.get(packInfo.count) || { packInfo, hits: [] };
+    group.hits.push(hit);
+    groups.set(packInfo.count, group);
+  }
+  const dominant = [...groups.values()].sort((a, b) => a.packInfo.count - b.packInfo.count)[0];
+  return summarizeCluster(dominant.hits, {
+    singleOnly: false,
+    packCount: dominant.packInfo.count,
+    packUnit: dominant.packInfo.unit || '本',
+    source,
+    defaultTaxRate
+  });
+}
+
+function formatPriceSourceLabel(entries, prefix = '') {
+  const names = [...new Set(entries.map((e) => e.source).filter(Boolean))];
+  if (names.length === 0) return '';
+  if (names.length === 1) return names[0];
+  if (prefix) {
+    const shown = names.slice(0, 3).join('・');
+    return names.length > 3 ? `${prefix}（${shown} 他${names.length - 3}店）` : `${prefix}（${shown}）`;
+  }
+  return names.join('・');
+}
+
+export function mergeSourceResults(jan, sourceEntries, options = {}) {
+  const validEntries = (sourceEntries ?? [])
+    .filter((entry) => entry && Array.isArray(entry.hits) && entry.hits.length > 0);
+  if (validEntries.length === 0) return null;
+
+  const byGroup = (group) => validEntries.filter((entry) => entry.group === group);
+  const officialEntries = byGroup('official');
+  const retailEntries = byGroup('retail');
+  const mallEntries = byGroup('mall');
+  const catalogEntries = byGroup('catalog');
+  const searchEntries = byGroup('search');
+
+  // Split mall hits strictly into new vs used so used listings never pollute
+  // brand voting, product names, or new retail prices.
+  const mallNewEntries = mallEntries
+    .map((entry) => ({ ...entry, hits: entry.hits.filter((hit) => !isUsedHit(hit)) }))
+    .filter((entry) => entry.hits.length > 0);
+  const mallUsedEntries = mallEntries
+    .map((entry) => ({ ...entry, hits: entry.hits.filter((hit) => isUsedHit(hit)) }))
+    .filter((entry) => entry.hits.length > 0);
+
+  const officialHits = officialEntries.flatMap((e) => e.hits);
+  const retailHits = retailEntries.flatMap((e) => e.hits);
+  const mallNewHits = mallNewEntries.flatMap((e) => e.hits);
+  const mallUsedHits = mallUsedEntries.flatMap((e) => e.hits);
+  const catalogHits = catalogEntries.flatMap((e) => e.hits);
+  const searchHits = searchEntries.flatMap((e) => e.hits);
+
+  // 1. Product name & primary source:
+  //    official > retail > catalog (JP) > mall (new) > catalog (non-JP) > search > mall (used)
+  let nameSourceEntry = null;
+  let representative = null;
+  let usedOnlyFallback = false;
+
+  const pickFromEntries = (entries, predicate = null) => {
+    for (const entry of entries) {
+      const filtered = predicate ? entry.hits.filter(predicate) : entry.hits;
+      const chosen = pickPreferredNameHit(filtered);
+      if (chosen) return { entry, hit: chosen };
+    }
+    return null;
+  };
+
+  const nameChoice =
+    pickFromEntries(officialEntries) ??
+    pickFromEntries(retailEntries, (hit) => !isCaseSaleName(hit.name)) ??
+    pickFromEntries(retailEntries) ??
+    pickFromEntries(catalogEntries, (hit) => hasJapaneseChars(hit.name)) ??
+    pickFromEntries(mallNewEntries) ??
+    pickFromEntries(catalogEntries) ??
+    pickFromEntries(searchEntries);
+
+  if (nameChoice) {
+    nameSourceEntry = nameChoice.entry;
+    representative = nameChoice.hit;
+  } else {
+    const usedChoice = pickFromEntries(mallUsedEntries);
+    if (!usedChoice) return null;
+    nameSourceEntry = usedChoice.entry;
+    representative = { ...usedChoice.hit, name: cleanUsedPrefix(usedChoice.hit.name) || usedChoice.hit.name };
+    usedOnlyFallback = true;
+  }
+
+  // 2. Determine unambiguous code-level tax rate (books / magazines / PMDA drugs = 10%)
+  const isBookOrMagazine = jan.length === 13 && (jan.startsWith('978') || jan.startsWith('979') || jan.startsWith('491'));
+  const isPmdaDrug = officialEntries.some((e) => e.source === 'PMDA医薬品情報');
+  const codeDefaultTaxRate = isBookOrMagazine || isPmdaDrug ? 10 : null;
+
+  // 3. New price: retail (singles) > official > mall (new singles) > mall (new case) > search (singles)
+  const retailSingleEntries = retailEntries
+    .map((e) => ({ ...e, hits: e.hits.filter((h) => Number.isFinite(h.price) && h.price > 0 && !isCaseSaleName(h.name)) }))
+    .filter((e) => e.hits.length > 0);
+  const officialPriceEntries = officialEntries
+    .map((e) => ({ ...e, hits: e.hits.filter((h) => Number.isFinite(h.price) && h.price > 0) }))
+    .filter((e) => e.hits.length > 0);
+  const mallNewSingleEntries = mallNewEntries
+    .map((e) => ({ ...e, hits: e.hits.filter((h) => Number.isFinite(h.price) && h.price > 0 && !isCaseSaleName(h.name)) }))
+    .filter((e) => e.hits.length > 0);
+  const mallNewPriceEntries = mallNewEntries
+    .map((e) => ({ ...e, hits: e.hits.filter((h) => Number.isFinite(h.price) && h.price > 0) }))
+    .filter((e) => e.hits.length > 0);
+  const searchPriceEntries = searchEntries
+    .map((e) => ({ ...e, hits: e.hits.filter((h) => Number.isFinite(h.price) && h.price > 0 && !isCaseSaleName(h.name)) }))
+    .filter((e) => e.hits.length > 0);
+
+  let price = null;
+  if (retailSingleEntries.length > 0) {
+    price = summarizeIntegratedPrices(
+      retailSingleEntries.flatMap((e) => e.hits),
+      { source: formatPriceSourceLabel(retailSingleEntries, '実店舗'), defaultTaxRate: codeDefaultTaxRate, singlesOnly: true }
+    );
+  } else if (officialPriceEntries.length > 0) {
+    price = summarizeIntegratedPrices(
+      officialPriceEntries.flatMap((e) => e.hits),
+      { source: formatPriceSourceLabel(officialPriceEntries), defaultTaxRate: codeDefaultTaxRate }
+    );
+  } else if (mallNewSingleEntries.length > 0) {
+    price = summarizeIntegratedPrices(
+      mallNewSingleEntries.flatMap((e) => e.hits),
+      { source: formatPriceSourceLabel(mallNewSingleEntries), defaultTaxRate: codeDefaultTaxRate, singlesOnly: true }
+    );
+  } else if (mallNewPriceEntries.length > 0) {
+    price = summarizeIntegratedPrices(
+      mallNewPriceEntries.flatMap((e) => e.hits),
+      { source: formatPriceSourceLabel(mallNewPriceEntries), defaultTaxRate: codeDefaultTaxRate }
+    );
+  } else if (searchPriceEntries.length > 0) {
+    price = summarizeIntegratedPrices(
+      searchPriceEntries.flatMap((e) => e.hits),
+      { source: formatPriceSourceLabel(searchPriceEntries), defaultTaxRate: codeDefaultTaxRate, singlesOnly: true }
+    );
+  }
+
+  // 4. Used price: always summarized independently from mall used hits.
+  const usedPrice = mallUsedHits.length > 0
+    ? summarizeIntegratedPrices(mallUsedHits, { source: formatPriceSourceLabel(mallUsedEntries) })
+    : null;
+
+  // 5. Brand / maker:
+  //    official > catalog > retail (non-store brand) > mall (new majority vote) > retail (store brand) > search
+  //    Used listings are excluded from brand voting.
+  const retailNonStoreBrand = retailHits.find((h) => h.brand && !isStoreNameBrand(h.brand))?.brand ?? '';
+  const retailStoreBrand = retailHits.find((h) => h.brand && isStoreNameBrand(h.brand))?.brand ?? '';
+  const brand =
+    officialHits.find((h) => h.brand)?.brand ||
+    catalogHits.find((h) => h.brand)?.brand ||
+    retailNonStoreBrand ||
+    majorityBrandFromHits(mallNewHits) ||
+    retailStoreBrand ||
+    searchHits.find((h) => h.brand)?.brand ||
+    '';
+
+  // 6. Image: retail > mall (new) > official > catalog > search > mall (used)
+  const imageUrl =
+    retailHits.find((h) => h.imageUrl)?.imageUrl ||
+    mallNewHits.find((h) => h.imageUrl)?.imageUrl ||
+    officialHits.find((h) => h.imageUrl)?.imageUrl ||
+    catalogHits.find((h) => h.imageUrl)?.imageUrl ||
+    searchHits.find((h) => h.imageUrl)?.imageUrl ||
+    mallUsedHits.find((h) => h.imageUrl)?.imageUrl ||
+    '';
+
+  // 7. Generic name & URL
+  const genericName = officialHits.find((h) => h.genericName)?.genericName || '';
+  const url = representative.url || retailHits.find((h) => h.url)?.url || mallNewHits.find((h) => h.url)?.url || '';
+
+  const cleanedName = stripInventoryStatus(representative.name);
+  return {
+    jan,
+    lookupVersion: 4,
+    name: cleanedName,
+    shortName: shortenProductName(representative.name, [brand]) || cleanedName,
+    maker: brand || '不明',
+    genericName,
+    price,
+    usedPrice,
+    source: nameSourceEntry.source,
+    usedOnlyFallback,
+    imageUrl,
+    url,
+    foundAt: new Date().toISOString()
+  };
+}
+
 export function buildResult(jan, hits, source) {
 if (!hits || hits.length === 0) return null;
 // New and used listings are priced separately; mixing them skews both.
-const usedHits = hits.filter((hit) => String(hit.name ?? '').includes('中古'));
-const newHits = hits.filter((hit) => !String(hit.name ?? '').includes('中古'));
+const usedHits = hits.filter((hit) => isUsedHit(hit));
+const newHits = hits.filter((hit) => !isUsedHit(hit));
 const price = summarizePrices(newHits);
 const usedPrice = summarizePrices(usedHits);
-// Majority vote: a few shops misregister the brand (e.g. FUJIFILM on a
-// Meta Quest listing), so the first hit's brand is not reliable.
-const brandCounts = new Map();
-for (const hit of hits) {
-if (hit.brand) brandCounts.set(hit.brand, (brandCounts.get(hit.brand) ?? 0) + 1);
-}
-const topBrand = [...brandCounts.entries()].sort((a, b) => b[1] - a[1])[0];
-// A lone brand among many listings is likely a misregistration
-// (1 of 30 Meta Quest listings said FUJIFILM). No name-based guessing.
-const brand = topBrand && (topBrand[1] >= 2 || hits.length <= 2) ? topBrand[0] : '';
-const productBrand = hits.find((hit) => hit.productBrand)?.productBrand?? '';
-const representative = [...(newHits.length ? newHits : hits)].sort((a, b) => {
-const aCase = isCaseSaleName(a.name)? 1: 0;
-const bCase = isCaseSaleName(b.name)? 1: 0;
-if (aCase!== bCase) return aCase - bCase;
-return a.name.length - b.name.length;
-})[0];
+// Majority vote from new listings only (or all hits when no new listing exists
+// and enough listings agree): prevents a lone used listing's misregistered brand
+// from taking over.
+const brandPool = newHits.length > 0 ? newHits : hits;
+const brand = majorityBrandFromHits(brandPool);
+const representative = pickPreferredNameHit(newHits.length ? newHits : hits);
 return {
 jan,
-lookupVersion: 3,
+lookupVersion: 4,
 name: stripInventoryStatus(representative.name),
 shortName: shortenProductName(representative.name, [brand]) || stripInventoryStatus(representative.name),
 maker: brand || '不明',
@@ -1296,10 +1694,13 @@ const item = Array.isArray(json) ? json[0] : null;
 const summary = item?.summary;
 if (!summary?.title) return [];
 const priceRaw = item?.onix?.ProductSupply?.SupplyDetail?.Price?.[0]?.PriceAmount;
-const price = Number.parseInt(String(priceRaw ?? ''), 10);
+const priceExclTax = Number.parseInt(String(priceRaw ?? ''), 10);
+const hasPrice = Number.isFinite(priceExclTax) && priceExclTax > 0;
 return [{
 name: String(summary.title),
-price: Number.isFinite(price) ? price : NaN,
+price: hasPrice ? Math.round(priceExclTax * 1.10) : NaN,
+priceExclTax: hasPrice ? priceExclTax : null,
+taxRate: hasPrice ? 10 : null,
 brand: String(summary.publisher ?? ''),
 productBrand: String(summary.author ?? ''),
 imageUrl: String(summary.cover ?? ''),
@@ -1312,10 +1713,13 @@ export async function fetchNdlIsbnJan(isbn, fetchTextFn = fetchText) {
 const xml = await fetchTextFn('https://ndlsearch.ndl.go.jp/api/opensearch?isbn=' + isbn + '&cnt=1').catch(() => '');
 const titles = [...String(xml).matchAll(/<title>([^<]+)<\/title>/g)].map((m) => m[1]).filter((t) => !t.includes('国立国会図書館'));
 if (titles.length === 0) return [];
-const price = Number.parseInt(xmlTag(xml, 'dcndl:price').replace(/[^0-9]/g, ''), 10);
+const priceExclTax = Number.parseInt(xmlTag(xml, 'dcndl:price').replace(/[^0-9]/g, ''), 10);
+const hasPrice = Number.isFinite(priceExclTax) && priceExclTax > 0;
 return [{
 name: titles[0],
-price: Number.isFinite(price) ? price : NaN,
+price: hasPrice ? Math.round(priceExclTax * 1.10) : NaN,
+priceExclTax: hasPrice ? priceExclTax : null,
+taxRate: hasPrice ? 10 : null,
 brand: xmlTag(xml, 'dc:publisher'),
 productBrand: '',
 imageUrl: '',
@@ -1506,10 +1910,11 @@ export async function fetchGeminiJan(jan, apiKey, options = {}) {
 export async function lookupJan(jan, options = {}) {
 const { yahooAppId = '', rakutenAppId = '', braveToken = '', geminiApiKey = '', geminiModel = 'gemini-3.5-flash-lite', upcItemDbEnabled = true, upcItemDbMinIntervalMs = 10000, cache = null, fetchJsonFn, fetchTextFn, fetchGeminiFn } = options;
 const aeonEnabled = options.aeonEnabled ?? Boolean(fetchTextFn);
+const retailEnabled = options.retailEnabled ?? false;
 const pmdaEnabled = options.pmdaEnabled ?? false;
 if (cache && cache[jan]) {
   if (String(cache[jan].source ?? '').startsWith('Gemini')) delete cache[jan];
-  else if (cache[jan].lookupVersion !== 3 && cache[jan].source !== '手動登録') delete cache[jan];
+  else if (cache[jan].lookupVersion !== 4 && cache[jan].source !== '手動登録') delete cache[jan];
   else {
     const cached = { ...cache[jan], fromCache: true };
     if (options.drugPriceIndex && !cached.drugPrice) {
@@ -1523,10 +1928,9 @@ if (jan.length === 18) return lookupJan(jan.slice(0, 13), options);
 if (jan.length === 20 && classifyJanCode(jan.slice(0, 13)).kind.startsWith('通常のJAN')) return lookupJan(jan.slice(0, 13), options);
 
 let result = null;
-let braveHits = [];
 if (jan.length === 13 && jan.startsWith('278')) {
 const hits = await fetchIsdnJan(jan, fetchTextFn).catch(() => []);
-const isdnResult = buildResult(jan, hits, '同人誌DB（ISDN）');
+const isdnResult = mergeSourceResults(jan, [{ source: '同人誌DB（ISDN）', group: 'official', hits }]);
 if (isdnResult && cache) cache[jan] = isdnResult;
 return isdnResult;
 }
@@ -1536,7 +1940,7 @@ return isdnResult;
 if (pmdaEnabled && jan.length === 13 && jan.startsWith('0') && !isValidJanCheckDigit(jan)) {
 const candidate = jan + [...'0123456789'].find((d) => isValidJanCheckDigit(jan + d));
 const pmdaHits = await fetchPmdaJan(candidate, fetchTextFn).catch(() => []);
-const pmdaResult = buildResult(jan, pmdaHits, 'PMDA医薬品情報');
+const pmdaResult = mergeSourceResults(jan, [{ source: 'PMDA医薬品情報', group: 'official', hits: pmdaHits }]);
 if (pmdaResult) {
 if (options.drugPriceIndex) {
 const entry = findDrugPrice(options.drugPriceIndex, { gtin: candidate, name: pmdaResult.name });
@@ -1547,77 +1951,84 @@ return pmdaResult;
 }
 }
 if (jan.length === 20 || jan.length === 24 || (jan.length === 13 && jan.startsWith('192')) || classifyJanCode(jan).kind.includes('インストア')) return null;
-if (jan.length === 13 && (jan.startsWith('978') || jan.startsWith('979'))) {
-const hits = await fetchOpenBdJan(jan, fetchJsonFn).catch(() => []);
-result = buildResult(jan, hits, 'openBD（書誌情報）');
+
+let retailTransientError = false;
+const isIsbn = jan.length === 13 && (jan.startsWith('978') || jan.startsWith('979'));
+if (isIsbn) {
+const openBdHits = await fetchOpenBdJan(jan, fetchJsonFn).catch(() => []);
+result = mergeSourceResults(jan, [{ source: 'openBD（書誌情報）', group: 'official', hits: openBdHits }]);
 if (!result) {
 const ndlHits = await fetchNdlIsbnJan(jan, fetchTextFn).catch(() => []);
-result = buildResult(jan, ndlHits, '国立国会図書館');
+result = mergeSourceResults(jan, [{ source: '国立国会図書館', group: 'official', hits: ndlHits }]);
 }
 }
 if (!result && jan.length === 14) {
 const pmdaHits = pmdaEnabled ? await fetchPmdaJan(jan, fetchTextFn).catch(() => []) : [];
-result = buildResult(jan, pmdaHits, 'PMDA医薬品情報');
+result = mergeSourceResults(jan, [{ source: 'PMDA医薬品情報', group: 'official', hits: pmdaHits }]);
 }
 if (!result && jan.length !== 14) {
-// All product sources run in parallel; the winner is picked by the
-// established priority Yahoo > Rakuten > Aeon > PMDA > Brave > Open
-// Food Facts, with UPCitemdb as the overseas-only last product source.
-const [yahooHits, rakutenHits, aeonHits, pmdaHits, braveHitsRaw, offHits, upcHits] = await Promise.all([
-yahooAppId ? fetchYahooJan(jan, yahooAppId, fetchJsonFn).catch(() => []) : [],
-rakutenAppId ? fetchRakutenJan(jan, rakutenAppId, fetchJsonFn).catch(() => []) : [],
-aeonEnabled ? fetchAeonHokkaidoJan(jan, fetchTextFn).catch(() => []) : [],
-pmdaEnabled && jan.length === 13 ? fetchPmdaJan(jan, fetchTextFn).catch(() => []) : [],
-braveToken ? fetchBraveJan(jan, braveToken, fetchJsonFn).catch(() => []) : [],
-fetchOpenFactsJan(jan, fetchJsonFn).catch(() => []),
-upcItemDbEnabled && isOverseasEan(jan) ? fetchUpcItemDbJan(jan, fetchJsonFn, upcItemDbMinIntervalMs).catch(() => []) : []
+// Query all enabled structured sources in parallel and merge per field so
+// clean names, brick-and-mortar retail prices, tax info, brands, and used
+// prices are combined without one source overwriting another's strengths.
+const retailFetchers = retailEnabled && jan.length === 13 ? [
+  ['イオンネットスーパー', fetchAeonShopJan],
+  ['西友ネットスーパー', fetchSeiyuJan],
+  ['サンドラッグ', fetchSundrugJan],
+  ['ツルハドラッグ', fetchTsuruhaJan],
+  ['カインズ', fetchCainzJan],
+  ['アスクル', fetchAskulJan],
+  ['ダイソーネットストア', fetchDaisoJan],
+  ['キャンドゥ', fetchCanDoJan],
+  ['ワッツオンライン', fetchWattsJan]
+] : [];
+
+const [
+  pmdaHits,
+  aeonRegionalHits,
+  retailSettled,
+  yahooHits,
+  rakutenHits,
+  offHits,
+  upcHits,
+  braveHitsRaw
+] = await Promise.all([
+  pmdaEnabled && jan.length === 13 ? fetchPmdaJan(jan, fetchTextFn).catch(() => []) : [],
+  aeonEnabled ? fetchAeonHokkaidoJan(jan, fetchTextFn).catch(() => []) : [],
+  Promise.all(retailFetchers.map(async ([source, fetcher]) => {
+    try { return { source, group: 'retail', hits: await fetcher(jan, fetchTextFn) }; }
+    catch { retailTransientError = true; return { source, group: 'retail', hits: [] }; }
+  })),
+  yahooAppId ? fetchYahooJan(jan, yahooAppId, fetchJsonFn).catch(() => []) : [],
+  rakutenAppId ? fetchRakutenJan(jan, rakutenAppId, fetchJsonFn).catch(() => []) : [],
+  fetchOpenFactsJan(jan, fetchJsonFn).catch(() => []),
+  upcItemDbEnabled && isOverseasEan(jan) ? fetchUpcItemDbJan(jan, fetchJsonFn, upcItemDbMinIntervalMs).catch(() => []) : [],
+  braveToken ? fetchBraveJan(jan, braveToken, fetchJsonFn).catch(() => []) : []
 ]);
-braveHits = braveHitsRaw;
-result = buildResult(jan, yahooHits, 'Yahoo!ショッピング')
-?? buildResult(jan, rakutenHits, '楽天市場')
-?? buildResult(jan, aeonHits, 'イオンネットスーパー')
-?? buildResult(jan, pmdaHits, 'PMDA医薬品情報')
-?? buildResult(jan, braveHits, 'Brave検索')
-?? buildResult(jan, offHits, 'Open Food Facts')
-?? buildResult(jan, upcHits, 'UPCitemdb');
-if (result && result.maker === '不明') {
-const brand = offHits.find((hit) => hit.brand)?.brand ?? upcHits.find((hit) => hit.brand)?.brand ?? '';
-if (brand) result = { ...result, maker: brand };
-}
-}
-let retailTransientError = false;
-if (!result?.price && jan.length === 13 && (options.retailEnabled ?? false)) {
-  const retailSources = [
-    ['キャンドゥ', fetchCanDoJan],
-    ['ダイソーネットストア', fetchDaisoJan],
-    ['ワッツオンライン', fetchWattsJan],
-    ['アスクル', fetchAskulJan],
-    ['サンドラッグ', fetchSundrugJan],
-    ['ツルハドラッグ', fetchTsuruhaJan],
-    ['カインズ', fetchCainzJan],
-    ['イオンネットスーパー', fetchAeonShopJan],
-    ['西友ネットスーパー', fetchSeiyuJan]
-  ];
-  const settled = await Promise.all(retailSources.map(async ([source, fetcher]) => {
-    try { return { source, hits: await fetcher(jan, fetchTextFn) }; }
-    catch { retailTransientError = true; return { source, hits: [] }; }
-  }));
-  const priced = settled.find((entry) => entry.hits.some((hit) => hit.price && !(isCaseSaleName(hit.name) && extractPackCount(hit.name) >= 6)));
-  const identified = settled.find((entry) => entry.hits.length);
-  const chosen = priced ?? (!result ? identified : null);
-  if (chosen) {
-    const retailResult = buildResult(jan, chosen.hits, chosen.source);
-    if (retailResult) {
-      if (result?.maker && result.maker !== '不明' && retailResult.maker === '不明') retailResult.maker = result.maker;
-      result = retailResult;
+
+const sourceEntries = [
+  { source: 'PMDA医薬品情報', group: 'official', hits: pmdaHits },
+  { source: 'イオンネットスーパー', group: 'retail', hits: aeonRegionalHits },
+  ...retailSettled,
+  { source: 'Yahoo!ショッピング', group: 'mall', hits: yahooHits },
+  { source: '楽天市場', group: 'mall', hits: rakutenHits },
+  { source: 'Open Food Facts', group: 'catalog', hits: offHits },
+  { source: 'UPCitemdb', group: 'catalog', hits: upcHits },
+  { source: 'Brave検索', group: 'search', hits: braveHitsRaw }
+];
+
+result = mergeSourceResults(jan, sourceEntries);
+
+if (!result?.price && retailEnabled && jan.length === 13 && braveHitsRaw.length > 0 && !braveHitsRaw[0].price) {
+  try {
+    const enriched = await enrichBraveHitPrice(braveHitsRaw[0], jan, fetchTextFn);
+    if (enriched.price) {
+      const updatedEntries = sourceEntries.map((entry) =>
+        entry.source === 'Brave検索' ? { ...entry, hits: [enriched] } : entry
+      );
+      result = mergeSourceResults(jan, updatedEntries);
     }
-  }
-  if (!result?.price && braveHits?.length && !braveHits[0].price) {
-    try {
-      const enriched = await enrichBraveHitPrice(braveHits[0], jan, fetchTextFn);
-      if (enriched.price) result = buildResult(jan, [enriched], 'Brave検索');
-    } catch { retailTransientError = true; }
-  }
+  } catch { retailTransientError = true; }
+}
 }
 if (result && !result.price && retailTransientError) delete result.lookupVersion;
 if (result && options.drugPriceIndex && !result.drugPrice) {
@@ -1631,21 +2042,44 @@ if (result && cache && !result.doNotCache) cache[jan] = result;
 return result;
 }
 
-export function priceText(result) {
-const used = result?.usedPrice
-? '\n中古：約' + result.usedPrice.median.toLocaleString('ja-JP') + '円（' + result.usedPrice.count + '件の中央値、' + result.usedPrice.min.toLocaleString('ja-JP') + '〜' + result.usedPrice.max.toLocaleString('ja-JP') + '円）'
-: '';
-if (!result?.price) return (used ? '新品：不明（価格情報なし）' : '不明（価格情報なし）') + used;
-const price = result.price;
-const range = price.min.toLocaleString('ja-JP') + '〜' + price.max.toLocaleString('ja-JP') + '円';
+function formatSinglePriceBlock(price, fallbackSource, { isUsed = false } = {}) {
+const source = price.source || fallbackSource || '';
+const range = price.min === price.max
+  ? price.min.toLocaleString('ja-JP') + '円'
+  : price.min.toLocaleString('ja-JP') + '〜' + price.max.toLocaleString('ja-JP') + '円';
+const approx = price.rounded || price.count > 1 ? '約' : (price.taxRate ? '' : '約');
+const taxBadge = price.taxRate === 8 ? '軽減税率8%' : price.taxRate === 10 ? '税10%' : '';
+const amountText = price.taxRate && Number.isFinite(price.priceExclTax)
+  ? `税抜${approx}${price.priceExclTax.toLocaleString('ja-JP')}円 / 税込${approx}${price.median.toLocaleString('ja-JP')}円（${taxBadge}${price.count > 1 ? '・参考' : ''}）`
+  : `約${price.median.toLocaleString('ja-JP')}円（税込・参考）`;
+
+if (isUsed) {
+  const detail = price.count > 1
+    ? `${source ? source + ' ' : ''}${price.count}件${price.rounded ? '平均' : 'の中央値'}（${range}）`
+    : `${source ? source + ' ' : ''}1件`;
+  return `中古：${amountText} ${detail}`.trim();
+}
+
+const statLabel = price.rounded ? '平均' : 'の中央値';
 if (price.singleOnly) {
-return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' 単品' + price.count + '件の中央値（' + range + '）' + used;
+  if (price.count === 1 && price.taxRate) {
+    return `${amountText} ${source}`.trim();
+  }
+  return `${amountText} ${source} 単品${price.count}件${statLabel}（${range}）`.trim();
 }
 if (price.unitPrice) {
-const unit = price.packUnit || '本';
-return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.packCount + unit + 'ケース' + price.count + '件の中央値（1' + unit + 'あたり約' + price.unitPrice.toLocaleString('ja-JP') + '円）' + used;
+  const unit = price.packUnit || '本';
+  return `${amountText} ${source} ${price.packCount}${unit}ケース${price.count}件${statLabel}（1${unit}あたり約${price.unitPrice.toLocaleString('ja-JP')}円）`.trim();
 }
-return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.count + '件の中央値（' + range + '）' + used;
+return `${amountText} ${source} ${price.count}件${statLabel}（${range}）`.trim();
+}
+
+export function priceText(result) {
+const used = result?.usedPrice
+  ? '\n' + formatSinglePriceBlock(result.usedPrice, result.source, { isUsed: true })
+  : '';
+if (!result?.price) return (used ? '新品：不明（価格情報なし）' : '不明（価格情報なし）') + used;
+return formatSinglePriceBlock(result.price, result.source) + used;
 }
 
 function markdownLink(label, url) {
@@ -1736,21 +2170,7 @@ const lines = [
 `商品名：${result.shortName}`
 ];
 if (result.maker && result.maker !== '不明') lines.push(`ブランド：${result.maker}`);
-if (result.price) {
-
-const price = result.price;
-const range = price.min.toLocaleString('ja-JP') + '〜' + price.max.toLocaleString('ja-JP') + '円';
-if (price.singleOnly) {
-lines.push('小売価格：約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' 単品' + price.count + '件の中央値（' + range + '）');
-} else if (price.unitPrice) {
-const unit = price.packUnit || '本';
-lines.push('小売価格：約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.packCount + unit + 'ケース' + price.count + '件の中央値（1' + unit + 'あたり約' + price.unitPrice.toLocaleString('ja-JP') + '円）');
-} else {
-lines.push('小売価格：約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.count + '件の中央値（' + range + '）');
-}
-} else {
-lines.push('小売価格：不明（価格情報なし）');
-}
+lines.push(`小売価格：${priceText(result)}`);
 if (result.name && result.name!== result.shortName) {
 lines.push(`正式名称：${result.name}`);
 }
