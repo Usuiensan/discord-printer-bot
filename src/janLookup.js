@@ -997,7 +997,13 @@ return first;
 export function buildResult(jan, hits, source) {
 if (!hits || hits.length === 0) return null;
 const price = summarizePrices(hits);
-const brand = hits.find((hit) => hit.brand)?.brand?? '';
+// Majority vote: a few shops misregister the brand (e.g. FUJIFILM on a
+// Meta Quest listing), so the first hit's brand is not reliable.
+const brandCounts = new Map();
+for (const hit of hits) {
+if (hit.brand) brandCounts.set(hit.brand, (brandCounts.get(hit.brand) ?? 0) + 1);
+}
+const brand = [...brandCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? '';
 const productBrand = hits.find((hit) => hit.productBrand)?.productBrand?? '';
 const representative = [...hits].sort((a, b) => {
 const aCase = isCaseSaleName(a.name)? 1: 0;

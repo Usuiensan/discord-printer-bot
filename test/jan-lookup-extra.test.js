@@ -230,3 +230,12 @@ test('shop name first in a Brave title is not adopted as the product name', () =
   const hits = parseBraveResults(json, '4543112673404');
   assert.equal(hits[0].name, 'バンダイ BANDAI トリコ 菓子粉砕器 グルメスパイザー');
 });
+
+test('brand is decided by majority vote across hits', () => {
+  const hits = [
+    { name: 'Meta Quest 2 128GB', brand: 'FUJIFILM', price: 36139 },
+    { name: 'Meta Quest 2 128GB ライトグレー', brand: 'Meta', price: 37000 },
+    { name: 'Meta Quest 2 128GB', brand: 'Meta', price: 38000 }
+  ];
+  assert.equal(buildResult('0815820022695', hits, 'Yahoo!ショッピング').maker, 'Meta');
+});
