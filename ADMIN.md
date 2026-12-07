@@ -44,6 +44,7 @@ cp .env.example .env
 - `PRINTER_MONITOR_ENABLED`: 起動中にプリンタ状態を定期監視し、問題を Discord に通知するか
 - `PRINTER_MONITOR_INTERVAL_MS`: プリンタ状態の監視間隔。既定値は5000ms
 - `PRINTER_MONITOR_FAILURE_THRESHOLD`: 何回連続で異常を検出したら通知するか。既定値は3回
+- `PRINTER_MONITOR_OFFLINE_GRACE_MS`: オフライン単独の場合に、通知するまで継続を待つ時間。Wi-Fiの一時的な切断で通知しないための猶予で、既定値は600000ms（10分）。用紙切れ等が同時にある場合は連続検出回数で通知する
 - `PRINTER_MONITOR_POST_PRINT_PAUSE_MS`: 印刷完了後に状態監視を止める時間。既定値は5000ms
 - `MEMBER_JOIN_PRINT_ENABLED`: 新しいメンバーがサーバーへ参加した時にレシートを印刷するか
 - `PRINT_WIDTH_DOTS`: 印字幅。TM-T70II 58mm は通常 `384`

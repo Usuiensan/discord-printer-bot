@@ -72,7 +72,12 @@ let printerMonitorRunning = false;
 let printerMonitorPausedUntil = 0;
 let latestPrinterProblems = [];
 let printerEjected = false;
-const printerMonitorTracker = createPrinterMonitorTracker(config.printerMonitorFailureThreshold);
+const printerMonitorTracker = createPrinterMonitorTracker({
+  failureThreshold: config.printerMonitorFailureThreshold,
+  offlineGraceMs: config.printerMonitorOfflineGraceMs,
+  maxCheckGapMs: Math.max(60000, config.printerMonitorIntervalMs * 3)
+});
+let lastLoggedPrinterProblemKey = '';
 const aiChatHistories = new Map();
 const aiChatQueues = new Map();
 const activeAiJobs = new Map();
@@ -1566,7 +1571,8 @@ function startPrinterMonitor(readyClient) {
 
   console.log(
     `Printer monitor: enabled (${config.printerMonitorIntervalMs}ms, ` +
-    `${config.printerMonitorFailureThreshold} consecutive failures)`
+    `${config.printerMonitorFailureThreshold} consecutive failures, ` +
+    `offline grace ${config.printerMonitorOfflineGraceMs}ms)`
   );
   void checkAndNotifyPrinterStatus(readyClient);
   printerMonitorTimer = setInterval(() => {
@@ -1596,6 +1602,12 @@ async function checkAndNotifyPrinterStatus(readyClient) {
   }
 
   const hardProblems = problems.filter((problem) => problem !== NEAR_END_PROBLEM);
+  // 通知が猶予で抑制される間も、異常の開始・終了は journal に残す。
+  const problemKey = [...hardProblems].sort().join('|');
+  if (problemKey !== lastLoggedPrinterProblemKey) {
+    lastLoggedPrinterProblemKey = problemKey;
+    console.log(`Printer monitor status: ${problemKey || '正常'}`);
+  }
   const transition = printerMonitorTracker.record(hardProblems);
   if (transition.type === 'problem') {
     await sendPrinterMonitorMessage(readyClient, `プリンタに問題があります: ${hardProblems.join(' / ')}`, { error: true });
