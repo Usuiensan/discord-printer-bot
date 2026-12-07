@@ -852,7 +852,10 @@ const exactInUrl = url.includes(jan);
 if (!exactInText && !exactInUrl) continue;
 let price = extractSnippetPrice(text);
 const titleParts = rawTitle.split(/\s*[|｜]\s*/).filter(Boolean);
-let name = (titleParts[0] ?? '')
+// Some shops put their own name first: "楽天ビック | バンダイ｜BANDAI ...".
+let shopFirst = false;
+while (titleParts.length > 1 && /^(楽天ビック|楽天市場|ビックカメラ(\.com)?|ヨドバシ\.com|Amazon(\.co\.jp)?|Yahoo!ショッピング|アスクル|ダイソー|セリア|キャンドゥ|ワッツ|イオンネットスーパー|ネットで楽宅便)$/i.test(titleParts[0].trim())) { titleParts.shift(); shopFirst = true; }
+let name = (shopFirst ? titleParts.join(' ') : (titleParts[0] ?? ''))
 .replace(/^Amazon\.co\.jp\s*[:：]\s*/i, '')
 .replace(/\s*[-–—]\s*(楽天市場|Yahoo!ショッピング|Amazon|ヨドバシ\.com|ビックカメラ\.com).*$/i, '')
 .replace(/\s*[:：]\s*(食品・飲料・お酒|Food, Beverages & Alcohol)\s*$/i, '')

@@ -204,3 +204,13 @@ test('release-calendar Brave hit is not adopted as a product name', () => {
   }] } };
   assert.deepEqual(parseBraveResults(json, '0840006677222'), []);
 });
+
+test('shop name first in a Brave title is not adopted as the product name', () => {
+  const json = { web: { results: [{
+    title: '楽天ビック | バンダイ｜BANDAI トリコ 菓子粉砕器 グルメスパイザー',
+    url: 'https://biccamera.rakuten.co.jp/item/4543112673404',
+    description: '3,980円'
+  }] } };
+  const hits = parseBraveResults(json, '4543112673404');
+  assert.equal(hits[0].name, 'バンダイ BANDAI トリコ 菓子粉砕器 グルメスパイザー');
+});
