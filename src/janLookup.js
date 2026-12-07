@@ -1413,10 +1413,25 @@ export function mergeSourceResults(jan, sourceEntries, options = {}) {
     .filter((e) => e.hits.length > 0);
 
   let price = null;
-  if (retailSingleEntries.length > 0) {
+  if (retailSingleEntries.length > 0 || mallNewSingleEntries.length > 0) {
+    // Reference price combining physical stores and online malls. Each
+    // retail store contributes its price; each mall contributes one point
+    // (its listing median) so dozens of listings cannot swamp the stores.
+    const retailPoints = retailSingleEntries.flatMap((e) => e.hits);
+    const mallPoints = mallNewSingleEntries.map((e) => {
+      const prices = e.hits.map((h) => h.price).sort((a, b) => a - b);
+      const median = prices[Math.floor(prices.length / 2)];
+      return { ...e.hits[0], price: median };
+    });
+    const both = retailPoints.length > 0 && mallPoints.length > 0;
+    const label = both
+      ? '実店舗＋ネット（' + [...retailSingleEntries, ...mallNewSingleEntries].map((e) => e.source).filter((v, i, a) => a.indexOf(v) === i).slice(0, 4).join('・') + '）'
+      : retailPoints.length > 0
+        ? formatPriceSourceLabel(retailSingleEntries, '実店舗')
+        : formatPriceSourceLabel(mallNewSingleEntries);
     price = summarizeIntegratedPrices(
-      retailSingleEntries.flatMap((e) => e.hits),
-      { source: formatPriceSourceLabel(retailSingleEntries, '実店舗'), defaultTaxRate: codeDefaultTaxRate, singlesOnly: true }
+      [...retailPoints, ...mallPoints],
+      { source: label, defaultTaxRate: codeDefaultTaxRate, singlesOnly: true }
     );
   } else if (officialPriceEntries.length > 0) {
     price = summarizeIntegratedPrices(
@@ -1476,7 +1491,7 @@ export function mergeSourceResults(jan, sourceEntries, options = {}) {
   const cleanedName = stripInventoryStatus(representative.name);
   return {
     jan,
-    lookupVersion: 4,
+    lookupVersion: 5,
     name: cleanedName,
     shortName: shortenProductName(representative.name, [brand]) || cleanedName,
     maker: brand || '不明',
@@ -1506,7 +1521,7 @@ const brand = majorityBrandFromHits(brandPool);
 const representative = pickPreferredNameHit(newHits.length ? newHits : hits);
 return {
 jan,
-lookupVersion: 4,
+lookupVersion: 5,
 name: stripInventoryStatus(representative.name),
 shortName: shortenProductName(representative.name, [brand]) || stripInventoryStatus(representative.name),
 maker: brand || '不明',
@@ -1914,7 +1929,7 @@ const retailEnabled = options.retailEnabled ?? false;
 const pmdaEnabled = options.pmdaEnabled ?? false;
 if (cache && cache[jan]) {
   if (String(cache[jan].source ?? '').startsWith('Gemini')) delete cache[jan];
-  else if (cache[jan].lookupVersion !== 4 && cache[jan].source !== '手動登録') delete cache[jan];
+  else if (cache[jan].lookupVersion !== 5 && cache[jan].source !== '手動登録') delete cache[jan];
   else {
     const cached = { ...cache[jan], fromCache: true };
     if (options.drugPriceIndex && !cached.drugPrice) {
