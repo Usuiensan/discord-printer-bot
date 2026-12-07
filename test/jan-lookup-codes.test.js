@@ -162,6 +162,16 @@ test('GS1-128 discount label (92 prefix) decodes kind, value and base JAN', asyn
   assert.equal(decoded.estimated, false);
   assert.equal(classifyJanCode('922900001002844233027851').kind, '値引きコード（GS1-128）');
   assert.equal(parseJanCode('922900001002844233027851').checkDigitOk, true);
+  // Second real label: 92 + 2 + 8 + 000020 (20%) + 2710018801688 (168 yen) + 1.
+  // The same base code also exists in the Aeon Hokkaido 24-digit form
+  // (1206 3896715 2710018801688); both forms coexist.
+  const aeon = decodeInstoreCode('922800002027100188016881');
+  assert.equal(aeon.discountKind, '割引');
+  assert.equal(aeon.discountRate, 20);
+  assert.equal(aeon.baseJan, '2710018801688');
+  assert.equal(aeon.basePrice, 168);
+  assert.equal(aeon.finalPrice, 134);
+  assert.equal(decodeInstoreCode('120638967152710018801688').finalPrice, 134);
   // 4-digit value form (22 digits total)
   const short = decodeInstoreCode('9229001002844233027851');
   assert.equal(short.discountRate, 10);
