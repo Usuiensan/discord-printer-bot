@@ -162,6 +162,14 @@ test('92-form Code 128 discount label decodes kind, value and base JAN', async (
   assert.equal(decoded.estimated, false);
   assert.equal(classifyJanCode('922900001002844233027851').kind, '値引きコード（92形式・Code 128）');
   assert.equal(parseJanCode('922900001002844233027851').checkDigitOk, true);
+  // Final digit is a GS1 check over all 23 preceding digits (weights
+  // 3,1 from the rightmost data digit); both real labels end in 1.
+  const { gs1CheckDigit, isValidGs1CheckDigit } = await import('../src/janLookup.js');
+  assert.equal(gs1CheckDigit('92290000100284423302785'), 1);
+  assert.equal(gs1CheckDigit('92280000202710018801688'), 1);
+  assert.equal(isValidGs1CheckDigit('922900001002844233027851'), true);
+  assert.equal(isValidGs1CheckDigit('922800002027100188016881'), true);
+  assert.equal(parseJanCode('922800002027100188016881').checkDigitOk, true);
   // Second real label: 92 + 2 + 8 + 000020 (20%) + 2710018801688 (168 yen) + 1.
   // The same label's human-readable print is a different expression:
   // "1206 3896715 2710018801688" (date + discount type code + base JAN).

@@ -34,7 +34,7 @@ import { createPrintBatcher } from './printBatcher.js';
 import { isOwnBotMessage } from './messageFilters.js';
 import { withErrorMention, withSilentFlags } from './discordMessageOptions.js';
 import { acknowledgeSlotInteraction, buildSlotMessage, drawSlot } from './slot.js';
-import { buildJanEmbedData, buildJanLabelBytes, classifyJanCode, decodeBookCode, decodeInstoreCode, decodeMagazineCode, expectedCheckDigit, gs1Country, fetchMakerOwner, formatJanReply, isValidJanCheckDigit, loadJanCache, lookupJan, makerCodeOf, parseJanCodes, saveJanCache } from './janLookup.js';
+import { buildJanEmbedData, buildJanLabelBytes, classifyJanCode, decodeBookCode, decodeInstoreCode, decodeMagazineCode, expectedCheckDigit, gs1CheckDigit, gs1Country, fetchMakerOwner, formatJanReply, isValidGs1CheckDigit, isValidJanCheckDigit, loadJanCache, lookupJan, makerCodeOf, parseJanCodes, saveJanCache } from './janLookup.js';
 import { ensureDrugPriceIndex } from './drugPrice.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -1102,12 +1102,14 @@ async function registerCommands(readyClient) {
 
 function buildJanInfoFields(jan, makerInfo = null) {
   const cls = classifyJanCode(jan);
-  const checkTarget = (jan.length === 22 || jan.length === 24) && jan.startsWith('92') ? jan.slice(-14, -1) : jan.length === 24 ? jan.slice(11) : jan.length === 20 || jan.length === 18 ? jan.slice(0, 13) : jan;
-  const ok = isValidJanCheckDigit(checkTarget);
+  const is92 = (jan.length === 22 || jan.length === 24) && jan.startsWith('92');
+  const checkTarget = jan.length === 24 && !is92 ? jan.slice(11) : jan.length === 20 || jan.length === 18 ? jan.slice(0, 13) : jan;
+  const ok = is92 ? isValidGs1CheckDigit(jan) && isValidJanCheckDigit(jan.slice(-14, -1)) : isValidJanCheckDigit(checkTarget);
+  const expected = is92 ? gs1CheckDigit(jan.slice(0, -1)) : expectedCheckDigit(checkTarget);
   const fields = [
     { name: jan.length > 14 ? 'コード' : 'JAN', value: jan, inline: jan.length <= 14 },
     { name: 'コード種別', value: cls.kind, inline: true },
-    { name: 'チェックデジット', value: ok ? '✓ 一致' : '✗ 不一致（' + (jan.length === 12 && /^(45|49)/.test(jan) ? '12桁として計算した場合は末尾は ' + expectedCheckDigit(jan) : '末尾は ' + expectedCheckDigit(checkTarget) + ' が正しい') + '）', inline: true }
+    { name: 'チェックデジット', value: ok ? '✓ 一致' : '✗ 不一致（' + (jan.length === 12 && /^(45|49)/.test(jan) ? '12桁として計算した場合は末尾は ' + expectedCheckDigit(jan) : '末尾は ' + expected + ' が正しい') + '）', inline: true }
   ];
   const country = gs1Country(jan);
   if (country && country !== '日本' && !/(インストア|値引き|RCN|NON-PLU)/.test(cls.kind)) {
