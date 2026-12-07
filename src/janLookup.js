@@ -1428,6 +1428,22 @@ const isdnResult = buildResult(jan, hits, '同人誌DB（ISDN）');
 if (isdnResult && cache) cache[jan] = isdnResult;
 return isdnResult;
 }
+// Some readers drop the final digit of a GTIN-14, leaving 13 digits
+// starting with 0 whose JAN-13 check digit fails. Recover the GTIN-14
+// check digit and try PMDA before treating it as an in-store code.
+if (pmdaEnabled && jan.length === 13 && jan.startsWith('0') && !isValidJanCheckDigit(jan)) {
+const candidate = jan + [...'0123456789'].find((d) => isValidJanCheckDigit(jan + d));
+const pmdaHits = await fetchPmdaJan(candidate, fetchTextFn).catch(() => []);
+const pmdaResult = buildResult(jan, pmdaHits, 'PMDA医薬品情報');
+if (pmdaResult) {
+if (options.drugPriceIndex) {
+const entry = findDrugPrice(options.drugPriceIndex, { gtin: candidate, name: pmdaResult.name });
+if (entry) pmdaResult.drugPrice = entry;
+}
+if (cache) cache[jan] = pmdaResult;
+return pmdaResult;
+}
+}
 if (jan.length === 20 || jan.length === 24 || (jan.length === 13 && jan.startsWith('192')) || classifyJanCode(jan).kind.includes('インストア')) return null;
 if (jan.length === 13 && (jan.startsWith('978') || jan.startsWith('979'))) {
 const hits = await fetchOpenBdJan(jan, fetchJsonFn).catch(() => []);

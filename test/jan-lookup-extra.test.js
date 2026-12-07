@@ -170,6 +170,19 @@ test('prescription drug GTIN-14 resolves through PMDA', async () => {
   assert.match(result.genericName, /アスパラギン酸マグネシウム/);
 });
 
+test('GTIN-14 with the final digit dropped by a reader resolves through PMDA', async () => {
+  const html = '<div class="medicine"><div class="title">アトモキセチン錠5mg「トーワ」</div><div class="text"><span>一般名／成分名 :</span> <span>アトモキセチン塩酸塩</span></div></div>';
+  const result = await lookupJan('0498715514556', {
+    pmdaEnabled: true,
+    fetchTextFn: async (url) => {
+      assert.match(url, /pmda\.go\.jp\/PmdaSearch\/rdSearch\/01\/04987155145564/);
+      return html;
+    }
+  });
+  assert.equal(result.name, 'アトモキセチン錠5mg「トーワ」');
+  assert.equal(result.source, 'PMDA医薬品情報');
+});
+
 test('scanner output 01+GTIN-14 without parentheses parses', () => {
   assert.deepEqual(parseJanCode('0104987497303202'), { jan: '04987497303202', checkDigitOk: true });
   assert.deepEqual(parseJanCode('01049874973032021727033110ABC'), { jan: '04987497303202', checkDigitOk: true });
