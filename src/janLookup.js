@@ -256,7 +256,7 @@ if ((code.length === 22 || code.length === 24) && code.startsWith('92')) {
 return { kind: '値引きコード（92形式・Code 128）', detail: '区分2（割引）は実物確認済み。区分1・3の解釈は推定です。' };
 }
 if (code.length === 26) {
-return { kind: '見切りコード（ベイシア方式・26桁）', detail: 'インストア13桁＋消費期限月日・時刻＋見切りフラグ＋見切り価格＋C/D。実物未確認です。' };
+return { kind: '見切りコード（26桁）', detail: 'インストア13桁＋消費期限月日・時刻＋見切りフラグ＋見切り価格＋C/D。実物未確認です。' };
 }
 if (code.length === 24) {
 const tail = classifyJanCode(code.slice(11));
