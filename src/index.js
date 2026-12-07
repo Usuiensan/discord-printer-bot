@@ -34,8 +34,13 @@ import { createPrintBatcher } from './printBatcher.js';
 import { isOwnBotMessage } from './messageFilters.js';
 import { withErrorMention, withSilentFlags } from './discordMessageOptions.js';
 import { acknowledgeSlotInteraction, buildSlotMessage, drawSlot } from './slot.js';
-import { buildJanEmbedData, buildJanLabelBytes, classifyJanCode, decodeBookCode, decodeInstoreCode, decodeMagazineCode, expectedCheckDigit, gs1CheckDigit, gs1Country, fetchMakerOwner, formatJanReply, isDiscountCode8, isJanPlusDiscount22, isValidGs1CheckDigit, isValidJanCheckDigit, loadJanCache, lookupJan, makerCodeOf, parseJanCodes, saveJanCache } from './janLookup.js';
-import { ensureDrugPriceIndex } from './drugPrice.js';
+import {
+  loadPrintHistory,
+  savePrintHistory,
+  seedChannelLastMessageId,
+  selectCatchupMessages,
+  updateLastPrintedMessageId
+} from './printHistory.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SEQUENCE_STATE_PATH = join(__dirname, '..', 'run', 'print-sequence.json');
@@ -83,153 +88,91 @@ const aiChatQueues = new Map();
 const activeAiJobs = new Map();
 const aiDeepRetryContexts = new Map();
 const watchedChannelIds = new Set(config.channelIds ?? [config.channelId]);
-const janLookupChannelIds = new Set(config.janLookupChannelIds ?? []);
-let janCache = null;
-let drugPriceIndexPromise = null;
+const PRINT_HISTORY_PATH = join(__dirname, '..', config.printHistoryPath);
+let printHistoryState = null;
+let printHistorySaveChain = Promise.resolve();
+let catchupInProgress = false;
+const catchupEnqueuedMessageIds = new Set();
 
-function ensureDrugPriceIndexCached() {
-  if (!drugPriceIndexPromise) {
-    drugPriceIndexPromise = ensureDrugPriceIndex(config.drugPriceIndexPath).catch(() => null);
+async function ensurePrintHistory() {
+  if (!printHistoryState) {
+    printHistoryState = await loadPrintHistory(PRINT_HISTORY_PATH);
   }
-  return drugPriceIndexPromise;
+  return printHistoryState;
 }
 
-async function ensureJanCache() {
-  if (!janCache) {
-    janCache = await loadJanCache(config.janCachePath);
+function savePrintHistoryQueued(state) {
+  printHistorySaveChain = printHistorySaveChain
+    .then(() => savePrintHistory(PRINT_HISTORY_PATH, state))
+    .catch((error) => console.error('Failed to save print history:', error));
+  return printHistorySaveChain;
+}
+
+async function recordPrintedMessageId(channelId, messageId) {
+  if (!channelId || !messageId) return;
+  const state = await ensurePrintHistory();
+  if (updateLastPrintedMessageId(state, channelId, messageId)) {
+    await savePrintHistoryQueued(state);
   }
-  return janCache;
 }
 
-let janSaveChain = Promise.resolve();
-function saveJanCacheQueued(cache) {
-  janSaveChain = janSaveChain.then(() => saveJanCache(config.janCachePath, cache)).catch(() => {});
-  return janSaveChain;
-}
-const janLookupQueue = [];
-let janLookupActive = 0;
-const JAN_LOOKUP_MAX_CONCURRENT = 3;
-function enqueueJanLookup(job) {
-  janLookupQueue.push(job);
-  void pumpJanLookupQueue();
-}
-async function pumpJanLookupQueue() {
-  if (janLookupActive >= JAN_LOOKUP_MAX_CONCURRENT) return;
-  const job = janLookupQueue.shift();
-  if (!job) return;
-  janLookupActive += 1;
+async function catchupMissedMessages(activeClient) {
+  if (!config.printCatchupEnabled || catchupInProgress || printerEjected) return;
+  catchupInProgress = true;
   try {
-    await job();
-  } catch (error) {
-    console.error('JAN lookup job failed:', error);
-  }
-  janLookupActive -= 1;
-  void pumpJanLookupQueue();
-}
+    const state = await ensurePrintHistory();
+    const botUserId = activeClient.user?.id ?? '';
+    for (const channelId of watchedChannelIds) {
+      const channel = await activeClient.channels.fetch(channelId).catch(() => null);
+      if (!channel?.messages?.fetch) continue;
 
-async function handleJanLookupMessage(message) {
-  const parsedList = parseJanCodes(message.content ?? '');
-  if (parsedList.length === 0) return;
-  if (!parsedList.some((parsed) => parsed.checkDigitOk)) {
-    for (const parsed of parsedList) await processJanLookup(message, parsed);
-    return;
-  }
-  await addReaction(message, '🔍');
-  enqueueJanLookup(async () => {
-    for (const parsed of parsedList) {
-      await processJanLookup(message, parsed);
+      const lastId = state.lastPrintedMessageIds[channelId];
+      if (!lastId) {
+        const latest = await channel.messages.fetch({ limit: 1 }).catch(() => null);
+        const latestMsg = latest?.first?.();
+        if (latestMsg && seedChannelLastMessageId(state, channelId, latestMsg.id)) {
+          await savePrintHistoryQueued(state);
+          console.log(`Seeded print history for channel ${channelId} at message ${latestMsg.id}`);
+        }
+        continue;
+      }
+
+      const fetched = await channel.messages
+        .fetch({ after: lastId, limit: Math.min(100, Math.max(config.printCatchupMaxMessages * 2, 50)) })
+        .catch((error) => {
+          console.error(`Failed to fetch catchup messages for channel ${channelId}: ${error.message}`);
+          return null;
+        });
+      if (!fetched || fetched.size === 0) continue;
+
+      const missed = selectCatchupMessages(fetched, {
+        lastPrintedMessageId: lastId,
+        botUserId,
+        printedReactions: [config.printedReaction, config.printNearEndReaction],
+        maxAgeMs: config.printCatchupMaxAgeMs,
+        maxMessages: config.printCatchupMaxMessages,
+        isPrintable: (msg) =>
+          !catchupEnqueuedMessageIds.has(msg.id) &&
+          isPrintableUserMessage(msg) &&
+          !isAiChatMention(msg) &&
+          !isPreviewMessageCommand(msg)
+      });
+
+      if (missed.length === 0) {
+        const newest = [...fetched.values()].sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1)).at(-1);
+        if (newest) await recordPrintedMessageId(channelId, newest.id);
+        continue;
+      }
+
+      console.log(`Catching up ${missed.length} missed message(s) in channel ${channelId} (after ${lastId})`);
+      for (const msg of missed) {
+        catchupEnqueuedMessageIds.add(msg.id);
+        enqueuePrint(msg);
+      }
     }
-    await addReaction(message, '✅');
-  });
-}
-
-async function processJanLookup(message, parsed) {
-  const replySilent = (content) =>
-    message.reply(withSilentFlags({ content, allowedMentions: { parse: [] } })).catch(() => {});
-  const janInfo = buildJanInfoFields(parsed.jan, { code: makerCodeOf(parsed.jan), owner: '' });
-  if (!parsed.checkDigitOk) {
-    const embed = new EmbedBuilder()
-      .setTitle('チェックデジットが合いません')
-      .setColor(0xc53030)
-      .setDescription('末尾の数字が計算と一致しません。数字を確認してください。' + (janInfo.cls.detail ? '\n' + janInfo.cls.detail : ''))
-      .addFields(janInfo.fields);
-    await message.reply(withSilentFlags({ embeds: [embed], allowedMentions: { parse: [] } })).catch(() => {});
-    return;
+  } finally {
+    catchupInProgress = false;
   }
-  const cache = await ensureJanCache();
-  const wasCached = Boolean(cache[parsed.jan]);
-  const result = await lookupJan(parsed.jan, {
-    yahooAppId: config.yahooAppId,
-    rakutenAppId: config.rakutenAppId,
-    braveToken: config.braveSearchApiKey,
-    geminiApiKey: config.geminiApiKey,
-    geminiModel: config.geminiModel,
-    upcItemDbEnabled: config.upcItemDbEnabled,
-    aeonEnabled: true,
-    retailEnabled: true,
-    pmdaEnabled: true,
-    drugPriceIndex: await ensureDrugPriceIndexCached(),
-    cache
-  }).catch((error) => {
-    console.error(`JAN lookup failed for ${parsed.jan}:`, error);
-    return null;
-  });
-  if (result && !result.doNotCache) {
-    await saveJanCacheQueued(cache);
-  }
-  const makerInfo = await resolveJanMakerInfo(parsed.jan, result, cache);
-  if (!result) {
-    const isSpecialCode = !janInfo.cls.kind.startsWith('通常のJAN');
-    const embed = new EmbedBuilder()
-      .setTitle(isSpecialCode ? janInfo.cls.kind : '商品が見つかりませんでした')
-      .setColor(0x718096)
-      .addFields(buildJanInfoFields(parsed.jan, makerInfo).fields);
-    const detail = janInfo.cls.kind.startsWith('通常のJAN')
-      ? '全ての引き先で商品を特定できませんでした。'
-      : janInfo.cls.detail;
-    if (detail) embed.setDescription(detail);
-    const row = new ActionRowBuilder().addComponents(
-      new ButtonBuilder()
-        .setCustomId('jan:print:' + parsed.jan)
-        .setLabel('バーコード印刷')
-        .setEmoji('🏷️')
-        .setStyle(ButtonStyle.Primary)
-    );
-    if (makerInfo?.code && !makerInfo.owner) row.addComponents(gs1LinkButton(parsed.jan));
-    await message.reply(withSilentFlags({ embeds: [embed], components: [row], allowedMentions: { parse: [] } })).catch(() => {});
-    return;
-  }
-  const data = buildJanEmbedData(result, makerInfo);
-  const embed = new EmbedBuilder()
-    .setTitle(data.title)
-    .setColor(0x2b6cb0)
-    .addFields(data.fields)
-    .setFooter({ text: data.footer });
-  const discount = decodeInstoreCode(parsed.jan);
-  if (discount?.isDiscountLabel) {
-    const base = result.price?.median;
-    let value;
-    if (discount.discountRate) value = discount.discountRate + '%引き' + (base ? '（割引後 約' + Math.round(base * (100 - discount.discountRate) / 100).toLocaleString('ja-JP') + '円）' : '');
-    else if (discount.discountAmount) value = discount.discountAmount.toLocaleString('ja-JP') + '円引き（推定）' + (base ? '（割引後 約' + Math.max(base - discount.discountAmount, 0).toLocaleString('ja-JP') + '円）' : '');
-    else value = '新価格 約' + discount.newPrice.toLocaleString('ja-JP') + '円（推定）';
-    embed.addFields({ name: '値引き', value, inline: true });
-  }
-  if (data.description) embed.setDescription(data.description);
-  if (data.imageUrl) embed.setImage(data.imageUrl);
-  if (data.url) embed.setURL(data.url);
-  const row = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId('jan:print:' + result.jan)
-      .setLabel('バーコード印刷')
-      .setEmoji('🏷️')
-      .setStyle(ButtonStyle.Primary)
-  );
-  if (makerInfo?.code && !makerInfo.owner) row.addComponents(gs1LinkButton(result.jan));
-  await message
-    .reply(withSilentFlags({ embeds: [embed], components: [row], allowedMentions: { parse: [] } }))
-    .catch(async () => {
-      await replySilent(formatJanReply(result));
-    });
 }
 const printBatcher = createPrintBatcher({
   quietMs: config.printMergeQuietMs,
@@ -286,6 +229,7 @@ function enqueuePrint(message) {
       await markPrintSuccess(message, hasNearEndWarning());
       console.log(`Printed message ${message.id} from ${message.author.tag}`);
     }
+    await recordPrintedMessageId(message.channelId, message.id);
   });
 }
 
@@ -341,6 +285,7 @@ function enqueuePrintBatch(messages) {
       } else {
         await markPrintSuccess(message, hasNearEndWarning());
       }
+      await recordPrintedMessageId(message.channelId, message.id);
       console.log(`Printed message ${message.id} from ${message.author.tag}`);
     }
   }, {
@@ -649,6 +594,11 @@ client.once(Events.ClientReady, async (readyClient) => {
   await registerCommands(readyClient);
   await startEmbeddedPrintServer();
   startPrinterMonitor(readyClient);
+  void catchupMissedMessages(readyClient);
+});
+
+client.on(Events.ShardResume, () => {
+  void catchupMissedMessages(client);
 });
 
 async function startEmbeddedPrintServer() {
@@ -671,10 +621,6 @@ async function startEmbeddedPrintServer() {
 client.on(Events.MessageCreate, async (message) => {
   if (isOwnBotMessage(message)) {
     console.log(`Ignored own bot message ${message.id} from ${message.author.tag}`);
-    return;
-  }
-  if (janLookupChannelIds.has(message.channelId)) {
-    await handleJanLookupMessage(message);
     return;
   }
   if (!isWatchedChannelMessage(message)) {
@@ -745,10 +691,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
     if (interaction.commandName === 'fix') {
       await handleFixCommand(interaction);
     }
-    return;
-  }
-  if (interaction.isButton() && interaction.customId.startsWith('jan:print:')) {
-    await handleJanPrintButton(interaction);
     return;
   }
   if (!interaction.isButton() || !interaction.customId.startsWith('ai:')) return;
@@ -1097,140 +1039,6 @@ async function registerCommands(readyClient) {
     }
   } catch (error) {
     console.error('Failed to register slash commands:', error);
-  }
-}
-
-function buildJanInfoFields(jan, makerInfo = null) {
-  const cls = classifyJanCode(jan);
-  const is92 = (jan.length === 22 || jan.length === 24) && jan.startsWith('92');
-  const wholeCheck = is92 || jan.length === 26 || isJanPlusDiscount22(jan);
-  const checkTarget = jan.length === 24 && !is92 ? jan.slice(11) : jan.length === 20 || jan.length === 18 ? jan.slice(0, 13) : jan;
-  const ok = is92 ? isValidGs1CheckDigit(jan) && isValidJanCheckDigit(jan.slice(-14, -1))
-    : jan.length === 26 ? isValidGs1CheckDigit(jan) && isValidJanCheckDigit(jan.slice(0, 13))
-    : isJanPlusDiscount22(jan) || isDiscountCode8(jan) ? true
-    : isValidJanCheckDigit(checkTarget);
-  const expected = wholeCheck ? gs1CheckDigit(jan.slice(0, -1)) : expectedCheckDigit(checkTarget);
-  const fields = [
-    { name: jan.length > 14 ? 'コード' : 'JAN', value: jan, inline: jan.length <= 14 },
-    { name: 'コード種別', value: cls.kind, inline: true },
-    { name: 'チェックデジット', value: ok ? '✓ 一致' : '✗ 不一致（' + (jan.length === 12 && /^(45|49)/.test(jan) ? '12桁として計算した場合は末尾は ' + expectedCheckDigit(jan) : '末尾は ' + expected + ' が正しい') + '）', inline: true }
-  ];
-  const country = gs1Country(jan);
-  if (country && country !== '日本' && !/(インストア|値引き|RCN|NON-PLU)/.test(cls.kind)) {
-    fields.push({ name: '発行国（GS1）', value: country, inline: true });
-  }
-  const magazine = decodeMagazineCode(jan);
-  if (magazine) {
-    fields.push({ name: '雑誌コード', value: magazine.magazineCode, inline: true });
-    fields.push({ name: '発行', value: magazine.year + '年 ' + Number(magazine.issue) + '月号（' + magazine.format + '）', inline: true });
-    if (magazine.price) fields.push({ name: '本体価格', value: '約' + magazine.price.toLocaleString('ja-JP') + '円', inline: true });
-  }
-  const book = decodeBookCode(jan);
-  if (book) {
-    fields.push({ name: '書籍分類', value: book.classification, inline: true });
-    fields.push({ name: '本体価格', value: '約' + book.price.toLocaleString('ja-JP') + '円', inline: true });
-  }
-  const decoded = decodeInstoreCode(jan);
-  if (decoded?.isDiscountLabel) {
-    const what = decoded.discountRate ? decoded.discountRate + '%引き'
-      : decoded.discountAmount ? decoded.discountAmount.toLocaleString('ja-JP') + '円引き'
-      : decoded.newPrice ? '新価格 約' + decoded.newPrice.toLocaleString('ja-JP') + '円'
-      : decoded.finalPrice ? '見切り価格 約' + decoded.finalPrice.toLocaleString('ja-JP') + '円'
-      : '割引率未登録（種別コード ' + (decoded.discountTypeCode ?? '不明') + '）';
-    if (decoded.baseJan) fields.push({ name: '元JAN', value: decoded.baseJan, inline: true });
-    fields.push({ name: decoded.discountKind ?? '値引き', value: what + (decoded.estimated ? '（推定）' : ''), inline: true });
-    if (decoded.basePrice && decoded.finalPrice) {
-      fields.push({ name: '価格', value: '約' + decoded.basePrice.toLocaleString('ja-JP') + '円 → 約' + decoded.finalPrice.toLocaleString('ja-JP') + '円', inline: true });
-    } else if (decoded.basePrice) {
-      fields.push({ name: '元の価格', value: '約' + decoded.basePrice.toLocaleString('ja-JP') + '円', inline: true });
-    }
-    if (decoded.discountDate) fields.push({ name: '値引き日', value: decoded.discountDate, inline: true });
-    if (decoded.expiry) fields.push({ name: '消費期限', value: decoded.expiry, inline: true });
-  } else if (decoded?.price) {
-    fields.push({ name: '埋め込み価格（推定）', value: '約' + decoded.price.toLocaleString('ja-JP') + '円（税抜きか税込かはバーコードからは分かりません）', inline: true });
-  }
-  if (makerInfo?.code) {
-    fields.push({ name: 'メーカーコード', value: makerInfo.code + (makerInfo.owner ? '（持ち主：' + makerInfo.owner + '）' : ''), inline: false });
-  }
-  return { cls, fields };
-}
-
-function gs1LinkButton(jan) {
-  return new ButtonBuilder()
-    .setLabel('GS1でメーカー確認')
-    .setStyle(ButtonStyle.Link)
-    .setURL('https://www.gs1.org/services/verified-by-gs1?gtin=' + jan);
-}
-
-async function resolveJanMakerInfo(jan, result, cache) {
-  if (jan.length === 20 || jan.length === 24 || jan.length === 18 || jan.startsWith('192') || classifyJanCode(jan).kind.includes('インストア')) return null;
-  const code = makerCodeOf(jan);
-  if (!code) return null;
-  if (result?.maker && result.maker !== '不明') return { code, owner: result.maker };
-  const cacheKey = 'owner:' + code;
-  if (cache && typeof cache[cacheKey] === 'string') return { code, owner: cache[cacheKey] };
-  const owner = /^(45|49)/.test(jan) ? await fetchMakerOwner(code, config.braveSearchApiKey).catch(() => '') : '';
-  if (owner && cache) {
-    cache[cacheKey] = owner;
-    await saveJanCache(config.janCachePath, cache).catch(() => {});
-  }
-  return { code, owner };
-}
-async function handleJanPrintButton(interaction) {
-  const jan = interaction.customId.slice('jan:print:'.length);
-  const flags = MessageFlags.Ephemeral | MessageFlags.SuppressNotifications;
-  // NOTE: deferred replies drop the SuppressNotifications flag
-  // (see test/silent-messages.test.js), so ack first, then edit the reply.
-  await interaction.reply({ content: '印刷しています…', flags });
-  try {
-    const cache = await ensureJanCache();
-    let result = cache[jan] ?? null;
-    if (result?.source?.startsWith('Gemini') || (result && result.lookupVersion !== 5 && result.source !== '手動登録')) {
-      delete cache[jan];
-      result = null;
-    }
-    if (!result) {
-      result = await lookupJan(jan, {
-        yahooAppId: config.yahooAppId,
-        rakutenAppId: config.rakutenAppId,
-        braveToken: config.braveSearchApiKey,
-        geminiApiKey: config.geminiApiKey,
-        geminiModel: config.geminiModel,
-        upcItemDbEnabled: config.upcItemDbEnabled,
-        aeonEnabled: true,
-    retailEnabled: true,
-        pmdaEnabled: true,
-        drugPriceIndex: await ensureDrugPriceIndexCached(),
-        cache
-      });
-      if (result && !result.doNotCache) await saveJanCache(config.janCachePath, cache).catch(() => {});
-    }
-    if (!result) {
-      const cls = classifyJanCode(jan);
-      result = {
-        jan,
-        name: cls.kind,
-        shortName: cls.kind,
-        maker: '不明',
-        price: null,
-        source: '',
-        imageUrl: '',
-        url: ''
-      };
-    }
-    let imageBuffer = null;
-    if (result.imageUrl) {
-      imageBuffer = await fetch(result.imageUrl, { signal: AbortSignal.timeout(8000) })
-        .then(async (response) => (response.ok ? Buffer.from(await response.arrayBuffer()) : null))
-        .catch(() => null);
-    }
-    const bytes = await buildJanLabelBytes(result, imageBuffer, config.printWidthDots);
-    await sendRawToPrinter(bytes, config.printerName, config);
-    printerMonitorPausedUntil = Date.now() + config.printerMonitorPostPrintPauseMs;
-    await interaction.editReply({ content: '印刷しました：' + result.shortName });
-  } catch (error) {
-    console.error('JAN label print failed:', error);
-    await interaction.editReply({ content: '印刷に失敗しました：' + error.message });
   }
 }
 

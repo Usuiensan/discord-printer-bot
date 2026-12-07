@@ -192,13 +192,8 @@ export const config = {
   ollamaModel: optionalEnv('OLLAMA_MODEL', 'qwen3:8b'),
   ollamaThink: boolEnv('OLLAMA_THINK', true),
   ollamaKeepAlive: optionalEnv('OLLAMA_KEEP_ALIVE', '10m'),
-  janLookupChannelIds: listEnv('JAN_LOOKUP_CHANNEL_IDS'),
-  yahooAppId: optionalEnv('YAHOO_APP_ID', ''),
-  rakutenAppId: optionalEnv('RAKUTEN_APP_ID', ''),
-  braveSearchApiKey: optionalEnv('BRAVE_SEARCH_API_KEY', ''),
-  geminiApiKey: optionalEnv('GEMINI_API_KEY', ''),
-  geminiModel: optionalEnv('GEMINI_MODEL', 'gemini-3.5-flash-lite'),
-  upcItemDbEnabled: boolEnv('UPCITEMDB_ENABLED', true),
-  janCachePath: optionalEnv('JAN_CACHE_PATH', 'data/jan-cache.json'),
-  drugPriceIndexPath: optionalEnv('DRUG_PRICE_INDEX_PATH', 'data/drug-price-index.json')
+  printCatchupEnabled: boolEnv('PRINT_CATCHUP_ENABLED', true),
+  printCatchupMaxMessages: intEnv('PRINT_CATCHUP_MAX_MESSAGES', 30),
+  printCatchupMaxAgeMs: intEnv('PRINT_CATCHUP_MAX_AGE_MS', 24 * 60 * 60 * 1000),
+  printHistoryPath: optionalEnv('PRINT_HISTORY_PATH', 'run/print-history.json')
 };

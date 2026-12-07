@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { lookupJan, classifyJanCode, decodeInstoreCode, parseJanCode, priceText } from '../../src/janLookup.js';
+import { lookupJan, classifyJanCode, decodeInstoreCode, parseJanCode, priceText } from '../../../discord-barcode-bot/src/janLookup.js';
 import { EscPosBuilder } from '../../src/escpos.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
