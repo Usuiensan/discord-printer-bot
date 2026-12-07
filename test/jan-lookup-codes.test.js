@@ -150,7 +150,7 @@ test('overseas EAN codes show the issuing country', async () => {
   assert.equal(gs1Country('9784072966969'), null);
 });
 
-test('GS1-128 discount label (92 prefix) decodes kind, value and base JAN', async () => {
+test('92-form Code 128 discount label decodes kind, value and base JAN', async () => {
   const { decodeInstoreCode, classifyJanCode, parseJanCode } = await import('../src/janLookup.js');
   // Real label: 92 + 2 (割引) + 9 + 000010 (10%) + 0284423302785 (278 yen) + 1
   const decoded = decodeInstoreCode('922900001002844233027851');
@@ -160,7 +160,7 @@ test('GS1-128 discount label (92 prefix) decodes kind, value and base JAN', asyn
   assert.equal(decoded.basePrice, 278);
   assert.equal(decoded.finalPrice, 250);
   assert.equal(decoded.estimated, false);
-  assert.equal(classifyJanCode('922900001002844233027851').kind, '値引きコード（GS1-128）');
+  assert.equal(classifyJanCode('922900001002844233027851').kind, '値引きコード（92形式・Code 128）');
   assert.equal(parseJanCode('922900001002844233027851').checkDigitOk, true);
   // Second real label: 92 + 2 + 8 + 000020 (20%) + 2710018801688 (168 yen) + 1.
   // The same label's human-readable print is a different expression:
