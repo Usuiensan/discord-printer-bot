@@ -236,8 +236,12 @@ test('S-company sales-deadline JAN-13 is distinguished by constrained fields', a
   assert.equal(decoded.round, '1便(F)');
   assert.equal(decoded.deadlineHour, 14);
   assert.equal(decoded.weekday, '月曜日');
-  assert.equal(classifyJanCode('2041234151418').kind, 'インストアコード（S社販売期限形式の可能性）');
+  assert.equal(classifyJanCode('2041234151418').kind, 'インストアコード（セブン&アイ販売期限形式の可能性）');
   assert.equal(decodeInstoreCode('2041234151418'), null);
-  // Real in-store sample does not match (department 71 unknown).
+  // Unknown departments are accepted too (department name unknown).
+  const unknown = decodeSCompanyCode('2991234151416');
+  assert.equal(unknown.department, null);
+  assert.equal(unknown.departmentCode, '99');
+  // Real in-store sample does not match (round digit 8).
   assert.equal(decodeSCompanyCode('2710018801688'), null);
 });
