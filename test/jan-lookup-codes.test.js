@@ -226,3 +226,18 @@ test('26-digit markdown code (GS1 DataBar report, company B) decodes', async () 
   // Dropped final check digit is restored.
   assert.equal(parseJanCode(code.slice(0, 25)).jan, code);
 });
+
+test('S-company sales-deadline JAN-13 is distinguished by constrained fields', async () => {
+  const { decodeSCompanyCode, classifyJanCode, decodeInstoreCode } = await import('../src/janLookup.js');
+  // Synthetic: 2 + dept 04 (米飯) + item 1234 + round 1 + vendor 5
+  // + deadline 14 + weekday 1 (Mon) + CD 8
+  const decoded = decodeSCompanyCode('2041234151418');
+  assert.equal(decoded.department, '米飯');
+  assert.equal(decoded.round, '1便(F)');
+  assert.equal(decoded.deadlineHour, 14);
+  assert.equal(decoded.weekday, '月曜日');
+  assert.equal(classifyJanCode('2041234151418').kind, 'インストアコード（S社販売期限形式の可能性）');
+  assert.equal(decodeInstoreCode('2041234151418'), null);
+  // Real in-store sample does not match (department 71 unknown).
+  assert.equal(decodeSCompanyCode('2710018801688'), null);
+});

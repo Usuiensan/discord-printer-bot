@@ -218,6 +218,31 @@ if (prefix >= from && prefix <= to) return name;
 return null;
 }
 
+// GS1 DataBar report, company S sales-deadline JAN-13: fixed 2 +
+// department 2 + item 4 + delivery round 1 (1=F, 2=N, 3=Y) + vendor 1
+// + sales deadline hour 2 + delivery weekday 1 (1=Mon..7=Sun) + CD.
+// The constrained fields (known departments, round 1-3, hour, weekday
+// 1-7 in digit 12) distinguish it from a generic in-store code with
+// high probability, though not with certainty.
+const S_DEPARTMENTS = { '04': '米飯', '05': '冷蔵サンドイッチ', '09': '麺類・グラタン他', '10': 'サラダ・野菜鍋・麻婆豆腐ほか', '11': 'スイーツ', '30': '常温パン' };
+export function decodeSCompanyCode(jan) {
+const code = String(jan ?? '');
+if (!/^2\d{12}$/.test(code) || !isValidJanCheckDigit(code)) return null;
+const department = S_DEPARTMENTS[code.slice(1, 3)];
+const round = code[7];
+const deadlineHour = Number(code.slice(9, 11));
+const weekday = Number(code[11]);
+if (!department || !'123'.includes(round) || deadlineHour > 24 || weekday < 1 || weekday > 7) return null;
+return {
+department,
+itemCode: code.slice(3, 7),
+round: { '1': '1便(F)', '2': '2便(N)', '3': '3便(Y)' }[round],
+vendorCode: code[8],
+deadlineHour,
+weekday: '月火水木金土日'[weekday - 1] + '曜日'
+};
+}
+
 export function classifyJanCode(jan) {
 const code = String(jan ?? '');
 if (code.length === 18) {
@@ -256,6 +281,8 @@ if (p3 === '192') return { kind: '書籍コード（2段目）', detail: '書籍
 if (p3 === '978' || p3 === '979') return { kind: 'ISBN（書籍）', detail: '書籍のコードです。' };
 if (p3 === '977') return { kind: 'ISSN（定期刊行物）', detail: '雑誌・新聞などの定期刊行物のコードです。' };
 if (n2 >= 20 && n2 <= 29) {
+const sCompany = decodeSCompanyCode(code);
+if (sCompany) return { kind: 'インストアコード（S社販売期限形式の可能性）', detail: '部門：' + sCompany.department + '、アイテム：' + sCompany.itemCode + '、' + sCompany.round + '、ベンダー：' + sCompany.vendorCode + '、販売期限：' + sCompany.deadlineHour + '時、納品曜日：' + sCompany.weekday + '（GS1データバー報告書のS社形式。実物未確認）' };
 if (n2 >= 21 && n2 <= 27) {
 return { kind: 'インストアコード（NON-PLU）', detail: '多分、生鮮・計量商品にお店側が付けたコードです。価格や量目が数字の中に埋め込まれている形式で、メーカー商品ではないため商品名は引けません。' };
 }
@@ -441,6 +468,7 @@ if (!classifyJanCode(code).kind.includes('インストア')) return null;
 return decodeInstoreCode('0' + code);
 }
 if (code.length !== 13) return null;
+if (decodeSCompanyCode(code)) return null;
 if (!classifyJanCode(code).kind.includes('インストア')) return null;
 const price = Number(code.slice(8, 12));
 if (!price) return null;
