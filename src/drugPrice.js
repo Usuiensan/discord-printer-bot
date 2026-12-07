@@ -89,8 +89,12 @@ export function findDrugPrice(index, { gtin = '', name = '' } = {}) {
   for (const candidate of candidates) {
     if (index.byGtin?.[candidate]) return index.byGtin[candidate];
   }
-  const key = normalizeDrugName(name);
-  return (key && index.byName?.[key]) || null;
+  // PMDA titles can list several strengths: "A／B／C". Try each part.
+  for (const part of String(name ?? '').split('／')) {
+    const key = normalizeDrugName(part);
+    if (key && index.byName?.[key]) return index.byName[key];
+  }
+  return null;
 }
 
 export function drugPriceText(entry) {
