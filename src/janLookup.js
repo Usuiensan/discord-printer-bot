@@ -954,10 +954,20 @@ url
 
 export async function fetchAeonHokkaidoJan(jan, fetchTextFn = null) {
 if (jan.length !== 8 && jan.length !== 13) return [];
+// Regional Aeon net supermarkets share the same JAN-addressed detail
+// page system; try Hokkaido, then Tohoku (different assortments).
+const stores = [
+'https://ec.aeon-hokkaido.jp/rakutaku/item/detail.aspx?tcd=6336&no=',
+'https://ns.aeontohoku.net/netsuper/item/detail.aspx?tcd=71320&no='
+];
+for (const base of stores) {
 await waitAeonSlot();
-const url = 'https://ec.aeon-hokkaido.jp/rakutaku/item/detail.aspx?tcd=6336&no=' + jan;
+const url = base + jan;
 const html = fetchTextFn ? await fetchTextFn(url) : await fetchText(url);
-return parseAeonHokkaidoHtml(html, jan, url);
+const hits = parseAeonHokkaidoHtml(html, jan, url);
+if (hits.length) return hits;
+}
+return [];
 }
 
 // PMDA (医薬品医療機器総合機構) official GTIN redirect: the general
