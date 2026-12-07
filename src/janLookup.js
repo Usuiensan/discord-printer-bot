@@ -189,7 +189,7 @@ if (head.startsWith('491') && code[13] === '0') return { kind: '雑誌コード�
 return { kind: '18桁コード', detail: '' };
 }
 if ((code.length === 22 || code.length === 24) && code.startsWith('92')) {
-return { kind: '値引きコード（92形式・Code 128）', detail: '92＋区分（1=値引・2=割引・3=価格変更）＋プライスチェックデジット＋値＋元のJAN13桁＋チェックデジットの形式です。実物はFNC1/AIを含まない素のCode 128でした。区分2（割引）は実物で確認済み、区分1・3の解釈は仕様書の区分名からの推定です。' };
+return { kind: '値引きコード（92形式・Code 128）', detail: '区分2（割引）は実物確認済み。区分1・3の解釈は推定です。' };
 }
 if (code.length === 24) {
 const tail = classifyJanCode(code.slice(11));
