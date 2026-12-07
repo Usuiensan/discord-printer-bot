@@ -173,6 +173,9 @@ test('prescription drug GTIN-14 resolves through PMDA', async () => {
 test('scanner output 01+GTIN-14 without parentheses parses', () => {
   assert.deepEqual(parseJanCode('0104987497303202'), { jan: '04987497303202', checkDigitOk: true });
   assert.deepEqual(parseJanCode('01049874973032021727033110ABC'), { jan: '04987497303202', checkDigitOk: true });
+  assert.deepEqual(parseJanCode('04987497303202'), { jan: '04987497303202', checkDigitOk: true });
+  assert.deepEqual(parseJanCode('0498749730320217270331'), { jan: '04987497303202', checkDigitOk: true });
+  assert.deepEqual(parseJanCode('0498749730320210ABC123'), { jan: '04987497303202', checkDigitOk: true });
 });
 
 test('foreign-language Brave title is not adopted for a Japanese JAN', () => {
