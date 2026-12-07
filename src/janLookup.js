@@ -534,6 +534,9 @@ const waitRetailSlots = {
   daiso: createThrottle(1000),
   watts: createThrottle(1000),
   askul: createThrottle(1000),
+  sundrug: createThrottle(1000),
+  tsuruha: createThrottle(1000),
+  cainz: createThrottle(1000),
   bravePage: createThrottle(1000)
 };
 
@@ -826,6 +829,52 @@ export async function fetchAskulJan(jan, fetchTextFn = null) {
   }
   hits.sort((a, b) => Number(Boolean(b.price)) - Number(Boolean(a.price)));
   return hits.length ? [hits[0]] : [];
+}
+
+// Retail sites whose product URL is the JAN itself (verified 2026-12-07).
+export async function fetchSundrugJan(jan, fetchTextFn = null) {
+  if (jan.length !== 13) return [];
+  await waitRetailSlots.sundrug();
+  try {
+    return await fetchShopifyJan('https://sundrug-online.com/products/' + jan + '.js', jan, fetchTextFn);
+  } catch (error) {
+    if (/HTTP 404/.test(String(error?.message ?? error))) return [];
+    throw error;
+  }
+}
+export function parseOgProductHtml(html, jan, url) {
+  const text = String(html ?? '');
+  if (!text.includes(jan)) return [];
+  let name = decodeHtmlEntities(metaContent(html, 'og:title') ||
+    text.match(/itemprop="name"[^>]*>([^<]+)/)?.[1] ||
+    text.match(/<title>([^<]+)<\/title>/i)?.[1] || '');
+  name = name.replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)));
+  name = name.replace(/^【カインズ】/, '').split(/\s*[-–—|]\s*(?:メーカー別|通販|ホームセンター)/)[0].replace(/\s+/g, ' ').trim();
+  if (!name) return [];
+  const price = Number(text.match(/"price"\s*:\s*"?([0-9,]+)/)?.[1]?.replace(/,/g, '') ||
+    text.match(/itemprop="price"[^>]*content="([0-9,]+)"/)?.[1]?.replace(/,/g, '') || 0) || null;
+  return [{ name, price, brand: '', productBrand: '', imageUrl: metaContent(html, 'og:image'), url }];
+}
+export async function fetchTsuruhaJan(jan, fetchTextFn = null) {
+  if (jan.length !== 13) return [];
+  await waitRetailSlots.tsuruha();
+  const url = 'https://shop.tsuruha.co.jp/catalogsearch/result/?q=' + jan;
+  const html = await fetchTextLimited(url, fetchTextFn);
+  // A hit redirects to the product page; a miss stays on search results.
+  if (!/itemprop="name"/.test(html)) return [];
+  return parseOgProductHtml(html, jan, url);
+}
+export async function fetchCainzJan(jan, fetchTextFn = null) {
+  if (jan.length !== 13) return [];
+  await waitRetailSlots.cainz();
+  const url = 'https://www.cainz.com/g/' + jan + '.html';
+  try {
+    return parseOgProductHtml(await fetchTextLimited(url, fetchTextFn), jan, url);
+  } catch (error) {
+    if (/HTTP 404/.test(String(error?.message ?? error))) return [];
+    throw error;
+  }
 }
 
 export function parseBraveResults(json, jan) {
@@ -1513,7 +1562,10 @@ if (!result?.price && jan.length === 13 && (options.retailEnabled ?? false)) {
     ['キャンドゥ', fetchCanDoJan],
     ['ダイソーネットストア', fetchDaisoJan],
     ['ワッツオンライン', fetchWattsJan],
-    ['アスクル', fetchAskulJan]
+    ['アスクル', fetchAskulJan],
+    ['サンドラッグ', fetchSundrugJan],
+    ['ツルハドラッグ', fetchTsuruhaJan],
+    ['カインズ', fetchCainzJan]
   ];
   const settled = await Promise.all(retailSources.map(async ([source, fetcher]) => {
     try { return { source, hits: await fetcher(jan, fetchTextFn) }; }
