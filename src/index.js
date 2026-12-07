@@ -35,6 +35,7 @@ import { isOwnBotMessage } from './messageFilters.js';
 import { withErrorMention, withSilentFlags } from './discordMessageOptions.js';
 import { acknowledgeSlotInteraction, buildSlotMessage, drawSlot } from './slot.js';
 import { buildJanEmbedData, buildJanLabelBytes, classifyJanCode, decodeBookCode, decodeInstoreCode, decodeMagazineCode, expectedCheckDigit, gs1Country, fetchMakerOwner, formatJanReply, isValidJanCheckDigit, loadJanCache, lookupJan, makerCodeOf, parseJanCodes, saveJanCache } from './janLookup.js';
+import { ensureDrugPriceIndex } from './drugPrice.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SEQUENCE_STATE_PATH = join(__dirname, '..', 'run', 'print-sequence.json');
@@ -79,6 +80,14 @@ const aiDeepRetryContexts = new Map();
 const watchedChannelIds = new Set(config.channelIds ?? [config.channelId]);
 const janLookupChannelIds = new Set(config.janLookupChannelIds ?? []);
 let janCache = null;
+let drugPriceIndexPromise = null;
+
+function ensureDrugPriceIndexCached() {
+  if (!drugPriceIndexPromise) {
+    drugPriceIndexPromise = ensureDrugPriceIndex(config.drugPriceIndexPath).catch(() => null);
+  }
+  return drugPriceIndexPromise;
+}
 
 async function ensureJanCache() {
   if (!janCache) {
@@ -152,12 +161,15 @@ async function processJanLookup(message, parsed) {
     geminiModel: config.geminiModel,
     upcItemDbEnabled: config.upcItemDbEnabled,
     aeonEnabled: true,
+    retailEnabled: true,
+    pmdaEnabled: true,
+    drugPriceIndex: await ensureDrugPriceIndexCached(),
     cache
   }).catch((error) => {
     console.error(`JAN lookup failed for ${parsed.jan}:`, error);
     return null;
   });
-  if ((result && !wasCached && !result.doNotCache) || (wasCached && !cache[parsed.jan])) {
+  if (result && !result.doNotCache) {
     await saveJanCacheQueued(cache);
   }
   const makerInfo = await resolveJanMakerInfo(parsed.jan, result, cache);
@@ -1089,7 +1101,7 @@ function buildJanInfoFields(jan, makerInfo = null) {
     { name: 'コード種別', value: cls.kind, inline: true }
   ];
   const country = gs1Country(jan);
-  if (country && country !== '日本') {
+  if (country && country !== '日本' && !/(インストア|値引き|RCN|NON-PLU)/.test(cls.kind)) {
     fields.push({ name: '発行国（GS1）', value: country, inline: true });
   }
   const magazine = decodeMagazineCode(jan);
@@ -1143,18 +1155,13 @@ async function resolveJanMakerInfo(jan, result, cache) {
 async function handleJanPrintButton(interaction) {
   const jan = interaction.customId.slice('jan:print:'.length);
   const flags = MessageFlags.Ephemeral | MessageFlags.SuppressNotifications;
-  const reference = await interaction.message.fetchReference().catch(() => null);
-  if (reference && reference.author.id !== interaction.user.id) {
-    await interaction.reply({ content: 'このボタンは投稿者だけが操作できます。', flags });
-    return;
-  }
   // NOTE: deferred replies drop the SuppressNotifications flag
   // (see test/silent-messages.test.js), so ack first, then edit the reply.
   await interaction.reply({ content: '印刷しています…', flags });
   try {
     const cache = await ensureJanCache();
     let result = cache[jan] ?? null;
-    if (result?.source?.startsWith('Gemini')) {
+    if (result?.source?.startsWith('Gemini') || (result && result.lookupVersion !== 3 && result.source !== '手動登録')) {
       delete cache[jan];
       result = null;
     }
@@ -1167,6 +1174,9 @@ async function handleJanPrintButton(interaction) {
         geminiModel: config.geminiModel,
         upcItemDbEnabled: config.upcItemDbEnabled,
         aeonEnabled: true,
+    retailEnabled: true,
+        pmdaEnabled: true,
+        drugPriceIndex: await ensureDrugPriceIndexCached(),
         cache
       });
       if (result && !result.doNotCache) await saveJanCache(config.janCachePath, cache).catch(() => {});

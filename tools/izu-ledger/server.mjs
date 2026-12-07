@@ -14,8 +14,14 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = process.env.IZU_LEDGER_DATA_DIR || '/opt/izu-ledger-data';
 const PORT = Number(process.env.IZU_LEDGER_PORT || 8790);
 const HOST = process.env.IZU_LEDGER_HOST || '0.0.0.0';
-const PASSCODE = process.env.IZU_LEDGER_PASSCODE || '';
+const PATH_SECRET = process.env.IZU_LEDGER_PATH_SECRET || '';
+const SHEET_TOKEN = process.env.IZU_LEDGER_SHEET_TOKEN || '';
 const POLLER_TOKEN = process.env.IZU_LEDGER_POLLER_TOKEN || '';
+// AI receipt recognition relay (VM102): the Gemini key stays on VM102 in
+// its existing env; CT100 only holds a relay token. Photo is forwarded
+// for recognition and never stored here.
+const AI_RELAY_URL = process.env.IZU_AI_RELAY_URL || '';
+const AI_RELAY_TOKEN = process.env.IZU_AI_RELAY_TOKEN || '';
 const BOT_ENV_PATH = process.env.IZU_LEDGER_BOT_ENV || '/opt/discord-printer-bot/.env';
 export const DEFAULT_NAMES = ['よるみゃ','エフギア','てぬて','せい','うすいえんさん','subarunyan','紫曽','りーふ','つみき','ひなた','椅子','nodacchi','IYA','ぴまん！','ふぁぼにゃん'];
 const NAMES = (process.env.IZU_LEDGER_NAMES || '').split(',').map(s => s.trim()).filter(Boolean);
@@ -79,7 +85,7 @@ export function buildSlipBytes(entry) {
   b.line(`プール：${entry.pool}`);
   if (entry.content) b.line(`内容：${entry.content}`);
   for (const item of entry.items || []) {
-    b.line(`・${item.name || item.jan} x${item.qty} ${Number(item.amount).toLocaleString('ja-JP')}円`);
+    b.line(`・${item.name || item.jan} ${Number(item.unitPrice ?? item.amount ?? 0).toLocaleString('ja-JP')}円x${item.qty}=${(Number(item.unitPrice ?? item.amount ?? 0) * item.qty).toLocaleString('ja-JP')}円`);
   }
   if (entry.note) b.line(`備考：${entry.note}`);
   b.align('center');
@@ -89,30 +95,116 @@ export function buildSlipBytes(entry) {
   return b.build();
 }
 
-// ---- auth ----
-const attempts = new Map();
-function passcodeOk(req) {
-  if (!PASSCODE) return false;
-  const ip = req.socket.remoteAddress || '?';
-  const now = Date.now();
-  const rec = attempts.get(ip) || { count: 0, until: 0 };
-  if (rec.until > now) return false;
-  const given = req.headers['x-passcode'] || '';
-  const ok = given.length === PASSCODE.length &&
-    crypto.timingSafeEqual(Buffer.from(given), Buffer.from(PASSCODE));
-  if (!ok) {
-    rec.count += 1;
-    if (rec.count >= 10) { rec.until = now + 5 * 60_000; rec.count = 0; }
-    attempts.set(ip, rec);
-  } else attempts.delete(ip);
-  return ok;
+// ---- auth: long secret in URL path (no passcode screen) ----
+// The form and its API live under /<PATH_SECRET>/...; everything else 404s.
+// The spreadsheet endpoint uses a separate token so sharing the sheet does
+// not expose the app URL. Secrets live only in the CT100 env file.
+function secretEquals(given, expected) {
+  if (!expected || !given || given.length !== expected.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(given), Buffer.from(expected));
+}
+export function matchSecretPath(pathname, secret) {
+  const m = pathname.match(/^\/([^/]+)(\/.*)?$/);
+  if (!m) return null;
+  let given;
+  try { given = decodeURIComponent(m[1]); } catch { return null; }
+  if (!secretEquals(given, secret)) return null;
+  return m[2] || '/';
+}
+export function sheetCsvRow(name, price) {
+  // One CSV row for Sheets IMPORTDATA; guard against formula injection.
+  let n = String(name ?? '');
+  if (/^[=+\-@\t\r]/.test(n)) n = "'" + n;
+  const cell = `"${n.replaceAll('"', '""')}"`;
+  const p = price != null && Number.isFinite(price) ? String(Math.round(price)) : '';
+  return `${cell},${p}\n`;
+}
+// Burst-tolerant global rate limit for the sheet endpoint (upstream APIs).
+const sheetHits = [];
+function sheetRateOk(now = Date.now()) {
+  while (sheetHits.length && sheetHits[0] < now - 60_000) sheetHits.shift();
+  if (sheetHits.length >= 120) return false;
+  sheetHits.push(now);
+  return true;
+}
+// ---- AI receipt extraction: validate/sanitize model output ----
+// Printed payment total and item-derived sum are kept separate; a
+// mismatch is reported, never silently "fixed".
+function cleanMoney(v, { allowNegative = false } = {}) {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Math.round(Number(v));
+  if (!Number.isFinite(n)) return null;
+  if (allowNegative ? (n < -1_000_000 || n > 1_000_000) : (n < 0 || n > 1_000_000)) return null;
+  return n;
+}
+export function sanitizeReceiptAi(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const store = typeof raw.store === 'string' ? raw.store.trim().slice(0, 40) : '';
+  const date = typeof raw.date === 'string' && /^\d{4}-\d{2}-\d{2}( \d{2}:\d{2})?$/.test(raw.date.trim())
+    ? raw.date.trim() : null;
+  const total = cleanMoney(raw.total);
+  const items = [];
+  for (const i of Array.isArray(raw.items) ? raw.items.slice(0, 50) : []) {
+    if (!i || typeof i !== 'object') continue;
+    const name = String(i.name ?? '').trim().slice(0, 100);
+    if (!name) continue;
+    const qtyRaw = Math.round(Number(i.qty));
+    const qty = Number.isFinite(qtyRaw) && qtyRaw >= 1 && qtyRaw <= 999 ? qtyRaw : 1;
+    let unitPrice = cleanMoney(i.unitPrice, { allowNegative: true });
+    const subtotal = cleanMoney(i.subtotal, { allowNegative: true });
+    if (unitPrice === null && subtotal !== null && qty > 0 && subtotal % qty === 0) {
+      unitPrice = subtotal / qty;
+    }
+    items.push({ name, unitPrice, qty, subtotal });
+  }
+  const itemsSum = items.length && items.every(i => i.subtotal !== null || i.unitPrice !== null)
+    ? items.reduce((s, i) => s + (i.subtotal ?? i.unitPrice * i.qty), 0) : null;
+  const discrepancy = (total !== null && itemsSum !== null && total !== itemsSum)
+    ? total - itemsSum : null;
+  return { store, date, total, items, itemsSum, discrepancy };
+}
+// Receipt AI calls share the VM102 Gemini quota with subtitle work:
+// keep them slow and few.
+const aiHits = [];
+let aiInFlight = 0;
+function aiRateOk(now = Date.now()) {
+  while (aiHits.length && aiHits[0] < now - 60_000) aiHits.shift();
+  if (aiHits.length >= 10 || aiInFlight >= 2) return false;
+  aiHits.push(now);
+  return true;
+}
+async function receiptAiResponse(body) {
+  if (!AI_RELAY_URL || !AI_RELAY_TOKEN) return { status: 503, value: { error: 'AI認識は未設定です' } };
+  const m = typeof body?.image === 'string'
+    && body.image.match(/^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/);
+  if (!m || m[2].length > 6_000_000) return { status: 400, value: { error: '画像を確認してください' } };
+  if (!aiRateOk()) return { status: 429, value: { error: 'AI認識が混み合っています。少し待ってください' } };
+  aiInFlight++;
+  try {
+    const res = await fetch(AI_RELAY_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${AI_RELAY_TOKEN}` },
+      body: JSON.stringify({ mimeType: `image/${m[1]}`, imageBase64: m[2] }),
+      signal: AbortSignal.timeout(50_000),
+    });
+    if (!res.ok) return { status: 502, value: { error: `AI認識に失敗しました（中継 HTTP ${res.status}）` } };
+    const clean = sanitizeReceiptAi(await res.json().catch(() => null));
+    if (!clean || (!clean.store && clean.total === null && !clean.items.length)) {
+      return { status: 502, value: { error: 'AI認識で読み取れませんでした' } };
+    }
+    return { status: 200, value: { ...clean, source: 'ai' } };
+  } catch {
+    return { status: 502, value: { error: 'AI認識に接続できませんでした' } };
+  } finally {
+    aiInFlight--;
+  }
 }
 function pollerOk(req) {
   return POLLER_TOKEN && req.headers.authorization === `Bearer ${POLLER_TOKEN}`;
 }
 
 function sendJson(res, status, value) {
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
   res.end(JSON.stringify(value));
 }
 function readBody(req, limit = 8 * 1024 * 1024) {
@@ -142,7 +234,7 @@ async function janLookupResponse(code) {
   }
   const result = await lookupJan(jan, {
     yahooAppId: botEnv.YAHOO_APP_ID || '', rakutenAppId: botEnv.RAKUTEN_APP_ID || '',
-    braveToken: botEnv.BRAVE_SEARCH_API_KEY || '',
+    braveToken: botEnv.BRAVE_SEARCH_API_KEY || '', retailEnabled: true,
   }).catch(() => null);
   if (!result) return { jan, kind, name: '', amount: null, priceNote: '商品が見つかりませんでした' };
   return { jan, kind, name: result.shortName || result.name || '', brand: result.maker || '',
@@ -152,13 +244,29 @@ async function janLookupResponse(code) {
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-    const p = url.pathname;
-    if (req.method === 'GET' && p === '/') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-      res.end(FORM_HTML);
+    let p = url.pathname;
+    if (req.method === 'GET' && p === '/health') return sendJson(res, 200, { ok: true });
+
+    // Spreadsheet JAN lookup: /sheet/<SHEET_TOKEN>/jan.csv?code=...
+    const sheetMatch = p.match(/^\/sheet\/([^/]+)\/jan\.csv$/);
+    if (sheetMatch) {
+      let given = '';
+      try { given = decodeURIComponent(sheetMatch[1]); } catch { /* 404 below */ }
+      if (req.method !== 'GET' || !secretEquals(given, SHEET_TOKEN)) {
+        return sendJson(res, 404, { error: 'not found' });
+      }
+      if (!sheetRateOk()) return sendJson(res, 429, { error: 'too many requests' });
+      const code = (url.searchParams.get('code') || '').replace(/\D/g, '');
+      let row = sheetCsvRow('', null);
+      if (code) {
+        const d = await janLookupResponse(code);
+        row = sheetCsvRow(d.name || '', d.amount ?? null);
+      }
+      res.writeHead(200, { 'content-type': 'text/csv; charset=utf-8',
+        'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+      res.end(row);
       return;
     }
-    if (req.method === 'GET' && p === '/health') return sendJson(res, 200, { ok: true });
 
     // print queue (poller token)
     if (p.startsWith('/api/print/')) {
@@ -189,13 +297,26 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 404, { error: 'not found' });
     }
 
-    if (!passcodeOk(req)) return sendJson(res, 401, { error: 'パスコードが違います' });
+    const rest = matchSecretPath(p, PATH_SECRET);
+    if (rest === null) return sendJson(res, 404, { error: 'not found' });
+    p = rest;
+    if (req.method === 'GET' && p === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+      res.end(FORM_HTML);
+      return;
+    }
 
     if (req.method === 'GET' && p === '/api/meta') {
       return sendJson(res, 200, { names: NAMES.length ? NAMES : DEFAULT_NAMES, types: TYPES, pools: POOLS });
     }
     if (req.method === 'GET' && p === '/api/jan') {
       return sendJson(res, 200, await janLookupResponse(url.searchParams.get('code') || ''));
+    }
+    if (req.method === 'POST' && p === '/api/receipt-ai') {
+      const body = JSON.parse((await readBody(req, 7 * 1024 * 1024)).toString('utf8'));
+      const r = await receiptAiResponse(body);
+      return sendJson(res, r.status, r.value);
     }
     if (req.method === 'POST' && p === '/api/entries') {
       const body = JSON.parse((await readBody(req)).toString('utf8'));
@@ -212,7 +333,8 @@ const server = http.createServer(async (req, res) => {
         note: String(body.note || '').slice(0, 200),
         items: Array.isArray(body.items) ? body.items.slice(0, 50).map(i => ({
           jan: String(i.jan || '').slice(0, 20), name: String(i.name || '').slice(0, 100),
-          qty: Math.max(1, Math.min(99, Number(i.qty) || 1)), amount: Math.round(Number(i.amount) || 0),
+          qty: Math.max(1, Math.min(999, Math.round(Number(i.qty) || 1))),
+          unitPrice: Math.round(Number(i.unitPrice ?? i.amount) || 0),
         })) : [],
         idempotencyKey: String(body.idempotencyKey || '').slice(0, 64),
         photo: null,
@@ -251,7 +373,8 @@ const server = http.createServer(async (req, res) => {
       for (const e of ledger.entries) rows.push([e.id, e.createdAt, e.name, e.type, e.pool, e.amount, e.content, e.note]);
       const csv = rows.map(r => r.map(v => `"${String(v ?? '').replaceAll('"', '""')}"`).join(',')).join('\n');
       res.writeHead(200, { 'content-type': 'text/csv; charset=utf-8',
-        'content-disposition': 'attachment; filename="izu-ledger.csv"' });
+        'content-disposition': 'attachment; filename="izu-ledger.csv"',
+        'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
       res.end('\ufeff' + csv);
       return;
     }
@@ -259,7 +382,7 @@ const server = http.createServer(async (req, res) => {
       const file = path.basename(p);
       const full = path.join(DATA_DIR, 'photos', file);
       if (!fs.existsSync(full)) return sendJson(res, 404, { error: 'not found' });
-      res.writeHead(200, { 'content-type': file.endsWith('.png') ? 'image/png' : 'image/jpeg', 'cache-control': 'no-store' });
+      res.writeHead(200, { 'content-type': file.endsWith('.png') ? 'image/png' : 'image/jpeg', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
       fs.createReadStream(full).pipe(res);
       return;
     }
@@ -273,8 +396,8 @@ const server = http.createServer(async (req, res) => {
 const FORM_HTML = fs.readFileSync(path.join(HERE, 'form.html'), 'utf8');
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  if (!PASSCODE || !POLLER_TOKEN) {
-    console.error('IZU_LEDGER_PASSCODE and IZU_LEDGER_POLLER_TOKEN are required');
+  if (!PATH_SECRET || !SHEET_TOKEN || !POLLER_TOKEN) {
+    console.error('IZU_LEDGER_PATH_SECRET, IZU_LEDGER_SHEET_TOKEN and IZU_LEDGER_POLLER_TOKEN are required');
     process.exit(1);
   }
   loadLedger();

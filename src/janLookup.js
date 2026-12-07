@@ -1,6 +1,7 @@
 import { readFile, writeFile, mkdir} from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { EscPosBuilder } from './escpos.js';
+import { drugPriceText, findDrugPrice } from './drugPrice.js';
 
 // JAN (EAN) lookup: Yahoo! Shopping API v3 (jan_code direct search) as the
 // primary source, Rakuten Ichiba API (keyword=JAN, caption-verified) as a
@@ -17,16 +18,28 @@ const PROMO_PHRASES = [
 ];
 
 export function normalizeJanInput(text) {
-const digits = String(text?? '')
-.replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
-.replace(/[\s\-‐ー]/g, '');
+const raw = String(text ?? '').replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0));
+// GS1 element string from a DataBar / GS1-128 scan, e.g. prescription
+// drug PTP: (01)14987190500035, optionally followed by (17) expiry
+// and (10) lot. Only the GTIN is used for lookup.
+const aiMatch = raw.match(/\(01\)\s*(\d{14})/);
+if (aiMatch) return aiMatch[1];
+// Scanner output without parentheses: AI 01 followed by GTIN-14,
+// optionally followed by more AIs (17 expiry, 10 lot, ...).
+const scannerMatch = raw.replace(/[\s\-‐ー]/g, '').match(/^01(\d{14})/);
+if (scannerMatch && isValidJanCheckDigit(scannerMatch[1])) return scannerMatch[1];
+// GTIN-14 with the AI 01 omitted but trailing AIs kept, e.g.
+// 0498749730320217270331 (expiry) or ...10LOT123.
+const bareGtinMatch = raw.replace(/[\s\-‐ー]/g, '').match(/^([0-2]\d{13})(?:17\d{6}|10.+)$/);
+if (bareGtinMatch && isValidJanCheckDigit(bareGtinMatch[1])) return bareGtinMatch[1];
+const digits = raw.replace(/[\s\-‐ー]/g, '');
 if (!/^\d+$/.test(digits)) return null;
-if (digits.length!== 8 && digits.length!== 12 && digits.length!== 13 && digits.length!== 18 && digits.length!== 20 && digits.length!== 24) return null;
+if (digits.length!== 8 && digits.length!== 12 && digits.length!== 13 && digits.length!== 14 && digits.length!== 18 && digits.length!== 20 && digits.length!== 24) return null;
 return digits;
 }
 
 export function isValidJanCheckDigit(jan) {
-if (!/^\d{8}$|^\d{12}$|^\d{13}$/.test(jan?? '')) return false;
+if (!/^\d{8}$|^\d{12}$|^\d{13}$|^\d{14}$/.test(jan?? '')) return false;
 const digits = [...jan].map(Number);
 const check = digits.pop();
 // EAN-13: weights 1,3,1,3... from the left. EAN-8: weights 3,1,3,1...
@@ -39,7 +52,7 @@ return (10 - (sum % 10)) % 10 === check;
 }
 
 export function expectedCheckDigit(jan) {
-if (!/^\d{8}$|^\d{12}$|^\d{13}$/.test(jan ?? '')) return null;
+if (!/^\d{8}$|^\d{12}$|^\d{13}$|^\d{14}$/.test(jan ?? '')) return null;
 const digits = [...jan].map(Number);
 const startWeight = jan.length === 13 ? 1 : 3;
 const sum = digits.slice(0, -1).reduce((total, digit, index) => {
@@ -186,6 +199,11 @@ if (head.kind.includes('インストア')) return { kind: '値引きコード（
 if (head.kind.startsWith('通常のJAN')) return { kind: '値引きコード（上貼りシール）', detail: '元のJANに割引率を組み合わせた値引きラベルのコードです。元のJANで商品を照会します。' };
 return { kind: '20桁コード', detail: '' };
 }
+if (code.length === 14) {
+const indicator = code[0];
+const unit = indicator === '0' ? '調剤包装単位' : indicator === '1' ? '販売包装単位' : indicator === '2' ? '元梱包装単位' : '集合包装';
+return { kind: 'GTIN-14（' + unit + '）', detail: '医療用医薬品ではPTPシート等の調剤包装単位にGTIN-13へ先頭0を付けた14桁、外箱等の販売包装単位に先頭1、元梱包装単位に先頭2を使います。PMDAの医薬品情報で照会します。' };
+}
 if (code.length === 13) {
 const p3 = code.slice(0, 3);
 const n2 = Number(code.slice(0, 2));
@@ -218,6 +236,7 @@ return { kind: 'UPC-A（海外商品）', detail: '北米の商品コード（UP
 if (code.length === 8) {
 const n2 = Number(code.slice(0, 2));
 if (n2 === 45 || n2 === 49) return { kind: '通常のJAN（8桁）', detail: '主に小型商品に付ける短い商品コードです。' };
+if (code[0] === '0' || code[0] === '2') return { kind: 'RCN（制限流通番号・インストアコード）', detail: '0または2で始まる8桁GTINはRCN（Restricted Circulation Number）で、採番した会社の管理下で内部流通専用に使う番号です。2〜7桁目は自由採番のため、メーカー商品名は引けません。' };
 return { kind: '8桁コード', detail: '店舗独自のインストアコード等の可能性があります。' };
 }
 return { kind: '不明', detail: '' };
@@ -509,6 +528,14 @@ return run;
 const waitYahooSlot = createThrottle(1000);
 const waitRakutenSlot = createThrottle(1000);
 const waitAeonSlot = createThrottle(1000);
+const waitPmdaSlot = createThrottle(1000);
+const waitRetailSlots = {
+  cando: createThrottle(1000),
+  daiso: createThrottle(1000),
+  watts: createThrottle(1000),
+  askul: createThrottle(1000),
+  bravePage: createThrottle(1000)
+};
 
 async function fetchJson(url, timeoutMs = 8000) {
 const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs)});
@@ -526,13 +553,288 @@ const json = await fetchJsonFn(url.toString());
 return parseYahooHits(json, jan, jan.startsWith('491'));
 }
 
+
+// --- Retail page price extraction ---
+// A set/lot total must never be adopted as the unit price. Explicit
+// per-unit spellings (¥110 / 1個, 110円/個, 1個あたり110円) win; a page
+// that only shows a set total yields no price.
+function validRetailPrice(value) {
+  const price = Number(value);
+  return Number.isFinite(price) && price >= 10 && price <= 1000000 ? Math.round(price) : null;
+}
+export function extractExplicitUnitPrice(text) {
+  const normalized = String(text ?? '').replace(/&yen;/g, '¥').normalize('NFKC').replace(/,/g, '');
+  const patterns = [
+    /(?:¥|￥)\s*(\d+)\s*\/\s*1\s*(?:個|本|袋|枚|箱|パック|セット)?/,
+    /(\d+)\s*円\s*\/\s*1?\s*(?:個|本|袋|枚|箱|パック)/,
+    /1\s*(?:個|本|袋|枚|箱|パック)あたり\s*(?:¥|￥)?\s*(\d+)\s*円?/,
+    /単価\s*[:：]?\s*(?:¥|￥)?\s*(\d+)\s*円?/
+  ];
+  for (const pattern of patterns) {
+    const price = validRetailPrice(normalized.match(pattern)?.[1]);
+    if (price) return price;
+  }
+  return null;
+}
+export function extractSnippetPrice(text) {
+  const explicit = extractExplicitUnitPrice(text);
+  if (explicit) return explicit;
+  const normalized = String(text ?? '').normalize('NFKC');
+  // Set/lot context without an explicit per-unit price: the visible
+  // amount is the lot total, not the JAN item's price.
+  if (/1セット\s*\d+\s*(?:個|本|袋|枚)入|セット価格|ケース販売|まとめ買い/.test(normalized)) return null;
+  const match = normalized.match(/([0-9][0-9,]*)\s*円/) || normalized.match(/[¥￥]\s*([0-9][0-9,]*)/);
+  return match ? validRetailPrice(match[1].replace(/,/g, '')) : null;
+}
+function decodeHtmlEntities(text) {
+  return String(text ?? '')
+    .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&yen;/g, '¥').replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&nbsp;/g, ' ')
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)));
+}
+function htmlToText(html) {
+  return decodeHtmlEntities(String(html ?? '')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' '))
+    .replace(/\s+/g, ' ').trim();
+}
+function metaContent(html, property) {
+  const pattern = new RegExp('<meta[^>]+(?:property|name)=["\']' + property.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '["\'][^>]+content=["\']([^"\']+)["\']', 'i');
+  const reverse = new RegExp('<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']' + property.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '["\']', 'i');
+  return decodeHtmlEntities(String(html ?? '').match(pattern)?.[1] ?? String(html ?? '').match(reverse)?.[1] ?? '');
+}
+export function extractPageUnitPrice(html, jan) {
+  const text = htmlToText(html);
+  if (jan && !String(html ?? '').includes(jan) && !text.includes(jan)) return null;
+  const explicit = extractExplicitUnitPrice(text);
+  if (explicit) return explicit;
+  if (/1セット\s*\d+\s*(?:個|本|袋|枚)入|セット価格|ケース販売/.test(text)) return null;
+  const metaPrice = validRetailPrice(metaContent(html, 'product:price:amount'));
+  if (metaPrice) return metaPrice;
+  const jsonLdPrice = validRetailPrice(String(html ?? '').match(/"price"\s*:\s*"?([0-9]+(?:\.[0-9]+)?)"?/)?.[1]);
+  if (jsonLdPrice) return jsonLdPrice;
+  const labelled = text.normalize('NFKC').match(/価格\s*[:：]?\s*(?:¥|￥)\s*([0-9,]+)\s*(?:円)?\s*[（(]税込[）)]/);
+  return labelled ? validRetailPrice(labelled[1].replace(/,/g, '')) : null;
+}
+async function fetchTextLimited(url, fetchTextFn = null, maxBytes = 1000000) {
+  if (fetchTextFn) {
+    const text = await fetchTextFn(url);
+    return String(text ?? '').slice(0, maxBytes);
+  }
+  const parsed = new URL(url);
+  if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('unsupported protocol');
+  const response = await fetch(url, {
+    headers: { Accept: 'text/html,application/json,*/*', 'User-Agent': 'discord-printer-bot-jan/1.0 (personal use)' },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(8000)
+  });
+  if (!response.ok) throw new Error('HTTP ' + response.status + ' for ' + parsed.hostname);
+  const finalHost = new URL(response.url || url).hostname;
+  if (finalHost !== parsed.hostname) throw new Error('cross-host redirect for ' + parsed.hostname);
+  if (!response.body) return (await response.text()).slice(0, maxBytes);
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) { await reader.cancel(); throw new Error('response too large for ' + parsed.hostname); }
+    chunks.push(value);
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))));
+}
+function isBlockedRetailHost(url) {
+  try {
+    const host = new URL(url).hostname;
+    return host.endsWith('.go.jp') || host === 'go.jp' || host === 'monolog.r-n-i.jp' ||
+      host === 'barcode.xyz' || host.endsWith('.barcode.xyz');
+  } catch { return true; }
+}
+export async function enrichBraveHitPrice(hit, jan, fetchTextFn = null) {
+  if (!hit || hit.price || !hit.url || isBlockedRetailHost(hit.url)) return hit;
+  await waitRetailSlots.bravePage();
+  const html = await fetchTextLimited(hit.url, fetchTextFn);
+  const price = extractPageUnitPrice(html, jan);
+  return price ? { ...hit, price } : hit;
+}
+export function parseShopifyProductJson(json, jan, url) {
+  if (!json || typeof json !== 'object') return [];
+  const body = String(json.body_html ?? '');
+  const variants = Array.isArray(json.variants) ? json.variants : [];
+  const variant = variants.find((entry) => String(entry?.barcode ?? '') === jan) ?? variants[0];
+  const identified = String(json.handle ?? '') === jan || body.includes(jan) ||
+    variants.some((entry) => String(entry?.barcode ?? '') === jan);
+  if (!identified || !json.title || !variant) return [];
+  // Shopify Ajax product JSON prices are in the currency subunit (sen).
+  const price = validRetailPrice(Number(variant.price) / 100);
+  const image = String(json.featured_image ?? json.images?.[0] ?? '');
+  return [{
+    name: String(json.title),
+    price,
+    brand: String(json.vendor ?? ''),
+    productBrand: '',
+    imageUrl: image.startsWith('//') ? 'https:' + image : image,
+    url
+  }];
+}
+export function parseCanDoHtml(html, jan, url) {
+  const text = htmlToText(html);
+  if (!text.includes(jan) && !String(html ?? '').includes(jan)) return [];
+  let name = metaContent(html, 'og:title') ||
+    decodeHtmlEntities(String(html ?? '').match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1]?.replace(/<[^>]+>/g, '') ?? '') ||
+    decodeHtmlEntities(String(html ?? '').match(/<title>([^<]+)<\/title>/i)?.[1] ?? '');
+  name = name.split(/[|｜]/)[0].replace(/\s+/g, ' ').trim();
+  if (!name) return [];
+  return [{
+    name,
+    price: extractPageUnitPrice(html, jan),
+    brand: 'Can★Do',
+    productBrand: '',
+    imageUrl: metaContent(html, 'og:image'),
+    url
+  }];
+}
+export function parseAskulSearchHtml(html) {
+  const codes = [];
+  for (const match of String(html ?? '').matchAll(/"itemIdList":\[([^\]]*)\]/g)) {
+    for (const code of match[1].matchAll(/"([A-Za-z0-9]+)"/g)) {
+      if (!codes.includes(code[1])) codes.push(code[1]);
+    }
+  }
+  for (const match of String(html ?? '').matchAll(/href=["'](?:https?:\/\/[^"']*)?\/p\/([A-Za-z0-9]+)\/?(?:\?[^"']*)?["']/g)) {
+    if (!codes.includes(match[1])) codes.push(match[1]);
+    if (codes.length >= 5) break;
+  }
+  return codes;
+}
+export function parseAskulProductHtml(html, jan, url) {
+  const text = htmlToText(html);
+  if (!text.includes(jan) && !String(html ?? '').includes(jan)) return [];
+  let name = '';
+  const jsonLdName = String(html ?? '').match(/"@type"\s*:\s*"Product"[\s\S]*?"name"\s*:\s*"([^"]+)"/)?.[1];
+  name = decodeHtmlEntities(jsonLdName || metaContent(html, 'og:title') ||
+    String(html ?? '').match(/<title>([^<]+)<\/title>/i)?.[1] || '');
+  name = name.split(/\s*[-–—]\s*アスクル/)[0].replace(/\s+/g, ' ').trim();
+  if (!name) return [];
+  const salesUnit = text.match(/販売単位\s*[:：]?\s*([^\s]+(?:（[^）]+）)?)/)?.[1] ?? '';
+  const lotMatch = (salesUnit + ' ' + name).match(/1(?:箱|ケース|セット)\s*[（(]\s*(\d+)\s*(?:本|個|袋|枚)入/);
+  let price = extractExplicitUnitPrice(text);
+  if (!price && !(lotMatch && Number(lotMatch[1]) > 1)) price = extractPageUnitPrice(html, jan);
+  return [{
+    name,
+    price,
+    brand: '',
+    productBrand: '',
+    imageUrl: metaContent(html, 'og:image'),
+    url
+  }];
+}
+async function fetchShopifyJan(url, jan, fetchTextFn) {
+  const text = await fetchTextLimited(url, fetchTextFn);
+  return parseShopifyProductJson(JSON.parse(text), jan, url.replace(/\.js$/, ''));
+}
+export async function fetchCanDoJan(jan, fetchTextFn = null) {
+  if (jan.length !== 13) return [];
+  await waitRetailSlots.cando();
+  const url = 'https://ec.cando-web.co.jp/item/' + jan;
+  try {
+    return parseCanDoHtml(await fetchTextLimited(url, fetchTextFn), jan, url);
+  } catch (error) {
+    if (/HTTP 404/.test(String(error?.message ?? error))) return [];
+    throw error;
+  }
+}
+export async function fetchDaisoJan(jan, fetchTextFn = null) {
+  if (jan.length !== 13) return [];
+  await waitRetailSlots.daiso();
+  try {
+    return await fetchShopifyJan('https://jp.daisonet.com/products/' + jan + '.js', jan, fetchTextFn);
+  } catch (error) {
+    if (/HTTP 404/.test(String(error?.message ?? error))) return [];
+    throw error;
+  }
+}
+
+export function parseWattsSearchHtml(html, jan) {
+  const hits = [];
+  const source = String(html ?? '');
+  let index = 0;
+  while ((index = source.indexOf('searchResult.push(', index)) >= 0) {
+    const start = source.indexOf('{', index);
+    if (start < 0) break;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let i = start; i < source.length; i += 1) {
+      const ch = source[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+      } else if (ch === '"') inString = true;
+      else if (ch === '{') depth += 1;
+      else if (ch === '}' && --depth === 0) { end = i; break; }
+    }
+    if (end < 0) break;
+    try {
+      const product = JSON.parse(source.slice(start, end + 1));
+      hits.push(...parseShopifyProductJson(product, jan, `https://watts-online.jp/products/${product.handle ?? ''}`));
+    } catch { /* ignore malformed embedded JSON */ }
+    index = end + 1;
+  }
+  return hits;
+}
+
+export async function fetchWattsJan(jan, fetchTextFn = null) {
+  if (jan.length !== 13) return [];
+  await waitRetailSlots.watts();
+  const searchUrl = 'https://watts-online.jp/search?type=product&q=' + encodeURIComponent(jan);
+  const html = await fetchTextLimited(searchUrl, fetchTextFn);
+  const embedded = parseWattsSearchHtml(html, jan);
+  if (embedded.length) return embedded;
+  const handles = [];
+  for (const match of html.matchAll(/\/products\/([0-9]+)/g)) {
+    if (!handles.includes(match[1])) handles.push(match[1]);
+    if (handles.length >= 5) break;
+  }
+  for (const handle of handles) {
+    try {
+      const hits = await fetchShopifyJan('https://watts-online.jp/products/' + handle + '.js', jan, fetchTextFn);
+      if (hits.length) return hits;
+    } catch (error) {
+      if (!/HTTP 404/.test(String(error?.message ?? error))) throw error;
+    }
+  }
+  return [];
+}
+export async function fetchAskulJan(jan, fetchTextFn = null) {
+  if (jan.length !== 13) return [];
+  await waitRetailSlots.askul();
+  const searchUrl = 'https://www.askul.co.jp/ksearch/?fluxSearch=ON&searchWord=' + encodeURIComponent(jan);
+  const codes = parseAskulSearchHtml(await fetchTextLimited(searchUrl, fetchTextFn));
+  const hits = [];
+  for (const code of codes) {
+    const url = 'https://www.askul.co.jp/p/' + code + '/';
+    try {
+      hits.push(...parseAskulProductHtml(await fetchTextLimited(url, fetchTextFn), jan, url));
+    } catch (error) {
+      if (!/HTTP 404/.test(String(error?.message ?? error))) throw error;
+    }
+  }
+  hits.sort((a, b) => Number(Boolean(b.price)) - Number(Boolean(a.price)));
+  return hits.length ? [hits[0]] : [];
+}
+
 export function parseBraveResults(json, jan) {
 const results = Array.isArray(json?.web?.results) ? json.web.results : [];
 const blockedHost = (url) => {
 try {
 const host = new URL(url).hostname;
 return host.endsWith('.go.jp') || host === 'go.jp' || host === 'monolog.r-n-i.jp' ||
-host === 'barcode.xyz' || host.endsWith('.barcode.xyz') || /file-download/.test(url);
+host === 'barcode.xyz' || host.endsWith('.barcode.xyz') || host === 'matome-search.com' || /file-download/.test(url);
 } catch {
 return true;
 }
@@ -552,11 +854,12 @@ const text = rawTitle + ' ' + description;
 const exactInText = text.includes(jan);
 const exactInUrl = url.includes(jan);
 if (!exactInText && !exactInUrl) continue;
-const priceMatch = text.match(/([0-9][0-9,]*)\s*円/) || text.match(/[¥￥]\s*([0-9][0-9,]*)/);
-let price = priceMatch ? Number(priceMatch[1].replace(/,/g, '')) : null;
-if (!Number.isFinite(price) || price < 10 || price > 1000000) price = null;
+let price = extractSnippetPrice(text);
 const titleParts = rawTitle.split(/\s*[|｜]\s*/).filter(Boolean);
-let name = (titleParts[0] ?? '')
+// Some shops put their own name first: "楽天ビック | バンダイ｜BANDAI ...".
+let shopFirst = false;
+while (titleParts.length > 1 && /^(楽天ビック|楽天市場|ビックカメラ(\.com)?|ヨドバシ\.com|Amazon(\.co\.jp)?|Yahoo!ショッピング|アスクル|ダイソー|セリア|キャンドゥ|ワッツ|イオンネットスーパー|ネットで楽宅便)$/i.test(titleParts[0].trim())) { titleParts.shift(); shopFirst = true; }
+let name = (shopFirst ? titleParts.join(' ') : (titleParts[0] ?? ''))
 .replace(/^Amazon\.co\.jp\s*[:：]\s*/i, '')
 .replace(/\s*[-–—]\s*(楽天市場|Yahoo!ショッピング|Amazon|ヨドバシ\.com|ビックカメラ\.com).*$/i, '')
 .replace(/\s*[:：]\s*(食品・飲料・お酒|Food, Beverages & Alcohol)\s*$/i, '')
@@ -569,6 +872,10 @@ for (const prefix of storePrefixes) {
 if (name.startsWith(prefix)) name = name.slice(prefix.length).trim();
 }
 if (!name || name.length < 3) continue;
+// Japanese JAN (45/49): a title in another language with diacritics
+// (e.g. a Hungarian shop's machine-translated listing) is not a usable
+// product name. ASCII-only English names stay allowed.
+if ((jan.startsWith('45') || jan.startsWith('49')) && !/[ぁ-んァ-ヶ一-龥]/.test(name) && /[À-ÖØ-öø-ÿĀ-ž]/.test(name)) continue;
 let brand = '';
 for (const part of titleParts.slice(1)) {
 const company = part.replace(/^(商品情報|製品情報)\s*[-–—]\s*/, '').trim();
@@ -583,6 +890,7 @@ if (/[ぁ-んァ-ヶ一-龥]/.test(name)) score += 15;
 if (url.includes('/-/en/') || /Food, Beverages & Alcohol/.test(rawTitle)) score -= 25;
 if (brand) score += 10;
 if (/(新発売|お知らせ|プレスリリース|口コミ|レビュー|評判|ブログ|特売)/.test(rawTitle)) score -= 25;
+if (/(発売日カレンダー|リリースカレンダー)/.test(rawTitle)) continue;
 if (/(ケース|まとめ買い|業務用)/.test(name) || /[×xX]\s*\d+/.test(name)) score -= 8;
 if (/^(イオン北海道|ネットで楽宅便)/.test(name)) score -= 30;
 candidates.push({
@@ -652,6 +960,26 @@ const html = fetchTextFn ? await fetchTextFn(url) : await fetchText(url);
 return parseAeonHokkaidoHtml(html, jan, url);
 }
 
+// PMDA (医薬品医療機器総合機構) official GTIN redirect: the general
+// public page lists the drug's sales name and generic name. Prescription
+// drugs carry GTIN-14 on the PTP sheet (indicator 0) and outer box (1).
+export function parsePmdaHtml(html, gtin14, url) {
+const text = String(html ?? '');
+const name = text.match(/<div class="title">([^<]+)<\/div>/)?.[1]?.trim() ?? '';
+if (!name) return [];
+const genericName = text.match(/一般名／成分名\s*:\s*<\/span>\s*<span>([^<]+)<\/span>/)?.[1]?.trim() ?? '';
+return [{ name, price: NaN, brand: '', genericName, productBrand: '', imageUrl: '', url }];
+}
+
+export async function fetchPmdaJan(jan, fetchTextFn = null) {
+const gtin14 = jan.length === 14 ? jan : jan.length === 13 ? '0' + jan : '';
+if (!gtin14) return [];
+await waitPmdaSlot();
+const url = 'https://www.pmda.go.jp/PmdaSearch/rdSearch/01/' + gtin14 + '?user=2';
+const html = fetchTextFn ? await fetchTextFn(url) : await fetchText(url);
+return parsePmdaHtml(html, gtin14, url);
+}
+
 // Fallback maker guess: many Japanese product names start with the maker
 // name (e.g. "明治 果汁グミ...", "キユーピー マヨネーズ..."). Used only when
 // the source provides no brand (Brave search results, some Rakuten items).
@@ -668,10 +996,23 @@ return first;
 
 export function buildResult(jan, hits, source) {
 if (!hits || hits.length === 0) return null;
-const price = summarizePrices(hits);
-const brand = hits.find((hit) => hit.brand)?.brand?? '';
+// New and used listings are priced separately; mixing them skews both.
+const usedHits = hits.filter((hit) => String(hit.name ?? '').includes('中古'));
+const newHits = hits.filter((hit) => !String(hit.name ?? '').includes('中古'));
+const price = summarizePrices(newHits);
+const usedPrice = summarizePrices(usedHits);
+// Majority vote: a few shops misregister the brand (e.g. FUJIFILM on a
+// Meta Quest listing), so the first hit's brand is not reliable.
+const brandCounts = new Map();
+for (const hit of hits) {
+if (hit.brand) brandCounts.set(hit.brand, (brandCounts.get(hit.brand) ?? 0) + 1);
+}
+const topBrand = [...brandCounts.entries()].sort((a, b) => b[1] - a[1])[0];
+// A lone brand among many listings is likely a misregistration
+// (1 of 30 Meta Quest listings said FUJIFILM). No name-based guessing.
+const brand = topBrand && (topBrand[1] >= 2 || hits.length <= 2) ? topBrand[0] : '';
 const productBrand = hits.find((hit) => hit.productBrand)?.productBrand?? '';
-const representative = [...hits].sort((a, b) => {
+const representative = [...(newHits.length ? newHits : hits)].sort((a, b) => {
 const aCase = isCaseSaleName(a.name)? 1: 0;
 const bCase = isCaseSaleName(b.name)? 1: 0;
 if (aCase!== bCase) return aCase - bCase;
@@ -679,10 +1020,13 @@ return a.name.length - b.name.length;
 })[0];
 return {
 jan,
+lookupVersion: 3,
 name: stripInventoryStatus(representative.name),
 shortName: shortenProductName(representative.name, [brand]) || stripInventoryStatus(representative.name),
-maker: brand || guessMakerFromName(representative.name) || '不明',
+maker: brand || '不明',
+genericName: hits.find((hit) => hit.genericName)?.genericName || '',
 price,
+usedPrice,
 source,
 imageUrl: representative.imageUrl || hits.find((hit) => hit.imageUrl)?.imageUrl || '',
 url: representative.url || '',
@@ -1074,19 +1418,45 @@ export async function fetchGeminiJan(jan, apiKey, options = {}) {
 export async function lookupJan(jan, options = {}) {
 const { yahooAppId = '', rakutenAppId = '', braveToken = '', geminiApiKey = '', geminiModel = 'gemini-3.5-flash-lite', upcItemDbEnabled = true, upcItemDbMinIntervalMs = 10000, cache = null, fetchJsonFn, fetchTextFn, fetchGeminiFn } = options;
 const aeonEnabled = options.aeonEnabled ?? Boolean(fetchTextFn);
+const pmdaEnabled = options.pmdaEnabled ?? false;
 if (cache && cache[jan]) {
   if (String(cache[jan].source ?? '').startsWith('Gemini')) delete cache[jan];
-  else return {...cache[jan], fromCache: true};
+  else if (cache[jan].lookupVersion !== 3 && cache[jan].source !== '手動登録') delete cache[jan];
+  else {
+    const cached = { ...cache[jan], fromCache: true };
+    if (options.drugPriceIndex && !cached.drugPrice) {
+      const entry = findDrugPrice(options.drugPriceIndex, { gtin: jan, name: cached.name });
+      if (entry) cached.drugPrice = entry;
+    }
+    return cached;
+  }
 }
 if (jan.length === 18) return lookupJan(jan.slice(0, 13), options);
 if (jan.length === 20 && classifyJanCode(jan.slice(0, 13)).kind.startsWith('通常のJAN')) return lookupJan(jan.slice(0, 13), options);
 
 let result = null;
+let braveHits = [];
 if (jan.length === 13 && jan.startsWith('278')) {
 const hits = await fetchIsdnJan(jan, fetchTextFn).catch(() => []);
 const isdnResult = buildResult(jan, hits, '同人誌DB（ISDN）');
 if (isdnResult && cache) cache[jan] = isdnResult;
 return isdnResult;
+}
+// Some readers drop the final digit of a GTIN-14, leaving 13 digits
+// starting with 0 whose JAN-13 check digit fails. Recover the GTIN-14
+// check digit and try PMDA before treating it as an in-store code.
+if (pmdaEnabled && jan.length === 13 && jan.startsWith('0') && !isValidJanCheckDigit(jan)) {
+const candidate = jan + [...'0123456789'].find((d) => isValidJanCheckDigit(jan + d));
+const pmdaHits = await fetchPmdaJan(candidate, fetchTextFn).catch(() => []);
+const pmdaResult = buildResult(jan, pmdaHits, 'PMDA医薬品情報');
+if (pmdaResult) {
+if (options.drugPriceIndex) {
+const entry = findDrugPrice(options.drugPriceIndex, { gtin: candidate, name: pmdaResult.name });
+if (entry) pmdaResult.drugPrice = entry;
+}
+if (cache) cache[jan] = pmdaResult;
+return pmdaResult;
+}
 }
 if (jan.length === 20 || jan.length === 24 || (jan.length === 13 && jan.startsWith('192')) || classifyJanCode(jan).kind.includes('インストア')) return null;
 if (jan.length === 13 && (jan.startsWith('978') || jan.startsWith('979'))) {
@@ -1097,21 +1467,28 @@ const ndlHits = await fetchNdlIsbnJan(jan, fetchTextFn).catch(() => []);
 result = buildResult(jan, ndlHits, '国立国会図書館');
 }
 }
-if (!result) {
+if (!result && jan.length === 14) {
+const pmdaHits = pmdaEnabled ? await fetchPmdaJan(jan, fetchTextFn).catch(() => []) : [];
+result = buildResult(jan, pmdaHits, 'PMDA医薬品情報');
+}
+if (!result && jan.length !== 14) {
 // All product sources run in parallel; the winner is picked by the
-// established priority Yahoo > Rakuten > Aeon > Brave > Open Food Facts,
-// with UPCitemdb as the overseas-only last product source.
-const [yahooHits, rakutenHits, aeonHits, braveHits, offHits, upcHits] = await Promise.all([
+// established priority Yahoo > Rakuten > Aeon > PMDA > Brave > Open
+// Food Facts, with UPCitemdb as the overseas-only last product source.
+const [yahooHits, rakutenHits, aeonHits, pmdaHits, braveHitsRaw, offHits, upcHits] = await Promise.all([
 yahooAppId ? fetchYahooJan(jan, yahooAppId, fetchJsonFn).catch(() => []) : [],
 rakutenAppId ? fetchRakutenJan(jan, rakutenAppId, fetchJsonFn).catch(() => []) : [],
 aeonEnabled ? fetchAeonHokkaidoJan(jan, fetchTextFn).catch(() => []) : [],
+pmdaEnabled && jan.length === 13 ? fetchPmdaJan(jan, fetchTextFn).catch(() => []) : [],
 braveToken ? fetchBraveJan(jan, braveToken, fetchJsonFn).catch(() => []) : [],
 fetchOpenFactsJan(jan, fetchJsonFn).catch(() => []),
 upcItemDbEnabled && isOverseasEan(jan) ? fetchUpcItemDbJan(jan, fetchJsonFn, upcItemDbMinIntervalMs).catch(() => []) : []
 ]);
+braveHits = braveHitsRaw;
 result = buildResult(jan, yahooHits, 'Yahoo!ショッピング')
 ?? buildResult(jan, rakutenHits, '楽天市場')
 ?? buildResult(jan, aeonHits, 'イオンネットスーパー')
+?? buildResult(jan, pmdaHits, 'PMDA医薬品情報')
 ?? buildResult(jan, braveHits, 'Brave検索')
 ?? buildResult(jan, offHits, 'Open Food Facts')
 ?? buildResult(jan, upcHits, 'UPCitemdb');
@@ -1119,6 +1496,40 @@ if (result && result.maker === '不明') {
 const brand = offHits.find((hit) => hit.brand)?.brand ?? upcHits.find((hit) => hit.brand)?.brand ?? '';
 if (brand) result = { ...result, maker: brand };
 }
+}
+let retailTransientError = false;
+if (!result?.price && jan.length === 13 && (options.retailEnabled ?? false)) {
+  const retailSources = [
+    ['キャンドゥ', fetchCanDoJan],
+    ['ダイソーネットストア', fetchDaisoJan],
+    ['ワッツオンライン', fetchWattsJan],
+    ['アスクル', fetchAskulJan]
+  ];
+  const settled = await Promise.all(retailSources.map(async ([source, fetcher]) => {
+    try { return { source, hits: await fetcher(jan, fetchTextFn) }; }
+    catch { retailTransientError = true; return { source, hits: [] }; }
+  }));
+  const priced = settled.find((entry) => entry.hits.some((hit) => hit.price && !(isCaseSaleName(hit.name) && extractPackCount(hit.name) >= 6)));
+  const identified = settled.find((entry) => entry.hits.length);
+  const chosen = priced ?? (!result ? identified : null);
+  if (chosen) {
+    const retailResult = buildResult(jan, chosen.hits, chosen.source);
+    if (retailResult) {
+      if (result?.maker && result.maker !== '不明' && retailResult.maker === '不明') retailResult.maker = result.maker;
+      result = retailResult;
+    }
+  }
+  if (!result?.price && braveHits?.length && !braveHits[0].price) {
+    try {
+      const enriched = await enrichBraveHitPrice(braveHits[0], jan, fetchTextFn);
+      if (enriched.price) result = buildResult(jan, [enriched], 'Brave検索');
+    } catch { retailTransientError = true; }
+  }
+}
+if (result && !result.price && retailTransientError) delete result.lookupVersion;
+if (result && options.drugPriceIndex && !result.drugPrice) {
+const entry = findDrugPrice(options.drugPriceIndex, { gtin: jan, name: result.name });
+if (entry) result = { ...result, drugPrice: entry };
 }
 if (!result && geminiApiKey) {
 result = await fetchGeminiJan(jan, geminiApiKey, { model: geminiModel, fetchFn: fetchGeminiFn }).catch(() => null);
@@ -1128,17 +1539,20 @@ return result;
 }
 
 export function priceText(result) {
-if (!result?.price) return '不明（価格情報なし）';
+const used = result?.usedPrice
+? '\n中古：約' + result.usedPrice.median.toLocaleString('ja-JP') + '円（' + result.usedPrice.count + '件の中央値、' + result.usedPrice.min.toLocaleString('ja-JP') + '〜' + result.usedPrice.max.toLocaleString('ja-JP') + '円）'
+: '';
+if (!result?.price) return (used ? '新品：不明（価格情報なし）' : '不明（価格情報なし）') + used;
 const price = result.price;
 const range = price.min.toLocaleString('ja-JP') + '〜' + price.max.toLocaleString('ja-JP') + '円';
 if (price.singleOnly) {
-return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' 単品' + price.count + '件の中央値（' + range + '）';
+return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' 単品' + price.count + '件の中央値（' + range + '）' + used;
 }
 if (price.unitPrice) {
 const unit = price.packUnit || '本';
-return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.packCount + unit + 'ケース' + price.count + '件の中央値（1' + unit + 'あたり約' + price.unitPrice.toLocaleString('ja-JP') + '円）';
+return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.packCount + unit + 'ケース' + price.count + '件の中央値（1' + unit + 'あたり約' + price.unitPrice.toLocaleString('ja-JP') + '円）' + used;
 }
-return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.count + '件の中央値（' + range + '）';
+return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.count + '件の中央値（' + range + '）' + used;
 }
 
 function markdownLink(label, url) {
@@ -1152,6 +1566,12 @@ const fields = [
 ];
 if (result.maker && result.maker !== '不明') {
 fields.push({ name: 'ブランド', value: result.maker, inline: true });
+}
+if (result.genericName) {
+fields.push({ name: '一般名／成分名', value: result.genericName, inline: false });
+}
+if (result.drugPrice) {
+fields.push({ name: '薬価', value: drugPriceText(result.drugPrice).replace(/^薬価 /, '') + '（薬価基準）', inline: true });
 }
 fields.push(
 { name: 'チェックデジット', value: isValidJanCheckDigit(result.jan) ? '✓ 一致' : '✗ 不一致', inline: true },
