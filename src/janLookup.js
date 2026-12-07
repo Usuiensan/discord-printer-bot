@@ -996,7 +996,11 @@ return first;
 
 export function buildResult(jan, hits, source) {
 if (!hits || hits.length === 0) return null;
-const price = summarizePrices(hits);
+// New and used listings are priced separately; mixing them skews both.
+const usedHits = hits.filter((hit) => String(hit.name ?? '').includes('中古'));
+const newHits = hits.filter((hit) => !String(hit.name ?? '').includes('中古'));
+const price = summarizePrices(newHits);
+const usedPrice = summarizePrices(usedHits);
 // Majority vote: a few shops misregister the brand (e.g. FUJIFILM on a
 // Meta Quest listing), so the first hit's brand is not reliable.
 const brandCounts = new Map();
@@ -1005,10 +1009,10 @@ if (hit.brand) brandCounts.set(hit.brand, (brandCounts.get(hit.brand) ?? 0) + 1)
 }
 const topBrand = [...brandCounts.entries()].sort((a, b) => b[1] - a[1])[0];
 // A lone brand among many listings is likely a misregistration
-// (1 of 30 Meta Quest listings said FUJIFILM); fall back to the name.
-const brand = topBrand && !(hits.length >= 5 && topBrand[1] === 1) ? topBrand[0] : '';
+// (1 of 30 Meta Quest listings said FUJIFILM). No name-based guessing.
+const brand = topBrand && (topBrand[1] >= 2 || hits.length <= 2) ? topBrand[0] : '';
 const productBrand = hits.find((hit) => hit.productBrand)?.productBrand?? '';
-const representative = [...hits].sort((a, b) => {
+const representative = [...(newHits.length ? newHits : hits)].sort((a, b) => {
 const aCase = isCaseSaleName(a.name)? 1: 0;
 const bCase = isCaseSaleName(b.name)? 1: 0;
 if (aCase!== bCase) return aCase - bCase;
@@ -1016,12 +1020,13 @@ return a.name.length - b.name.length;
 })[0];
 return {
 jan,
-lookupVersion: 2,
+lookupVersion: 3,
 name: stripInventoryStatus(representative.name),
 shortName: shortenProductName(representative.name, [brand]) || stripInventoryStatus(representative.name),
-maker: brand || guessMakerFromName(representative.name) || '不明',
+maker: brand || '不明',
 genericName: hits.find((hit) => hit.genericName)?.genericName || '',
 price,
+usedPrice,
 source,
 imageUrl: representative.imageUrl || hits.find((hit) => hit.imageUrl)?.imageUrl || '',
 url: representative.url || '',
@@ -1416,7 +1421,7 @@ const aeonEnabled = options.aeonEnabled ?? Boolean(fetchTextFn);
 const pmdaEnabled = options.pmdaEnabled ?? false;
 if (cache && cache[jan]) {
   if (String(cache[jan].source ?? '').startsWith('Gemini')) delete cache[jan];
-  else if (!cache[jan].price && cache[jan].lookupVersion !== 2) delete cache[jan];
+  else if (cache[jan].lookupVersion !== 3 && cache[jan].source !== '手動登録') delete cache[jan];
   else {
     const cached = { ...cache[jan], fromCache: true };
     if (options.drugPriceIndex && !cached.drugPrice) {
@@ -1534,17 +1539,20 @@ return result;
 }
 
 export function priceText(result) {
-if (!result?.price) return '不明（価格情報なし）';
+const used = result?.usedPrice
+? '\n中古：約' + result.usedPrice.median.toLocaleString('ja-JP') + '円（' + result.usedPrice.count + '件の中央値、' + result.usedPrice.min.toLocaleString('ja-JP') + '〜' + result.usedPrice.max.toLocaleString('ja-JP') + '円）'
+: '';
+if (!result?.price) return (used ? '新品：不明（価格情報なし）' : '不明（価格情報なし）') + used;
 const price = result.price;
 const range = price.min.toLocaleString('ja-JP') + '〜' + price.max.toLocaleString('ja-JP') + '円';
 if (price.singleOnly) {
-return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' 単品' + price.count + '件の中央値（' + range + '）';
+return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' 単品' + price.count + '件の中央値（' + range + '）' + used;
 }
 if (price.unitPrice) {
 const unit = price.packUnit || '本';
-return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.packCount + unit + 'ケース' + price.count + '件の中央値（1' + unit + 'あたり約' + price.unitPrice.toLocaleString('ja-JP') + '円）';
+return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.packCount + unit + 'ケース' + price.count + '件の中央値（1' + unit + 'あたり約' + price.unitPrice.toLocaleString('ja-JP') + '円）' + used;
 }
-return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.count + '件の中央値（' + range + '）';
+return '約' + price.median.toLocaleString('ja-JP') + '円（税込・参考） ' + result.source + ' ' + price.count + '件の中央値（' + range + '）' + used;
 }
 
 function markdownLink(label, url) {
