@@ -34,7 +34,7 @@ const bareGtinMatch = raw.replace(/[\s\-‐ー]/g, '').match(/^([0-2]\d{13})(?:1
 if (bareGtinMatch && isValidJanCheckDigit(bareGtinMatch[1])) return bareGtinMatch[1];
 const digits = raw.replace(/[\s\-‐ー]/g, '');
 if (!/^\d+$/.test(digits)) return null;
-if (digits.length!== 8 && digits.length!== 12 && digits.length!== 13 && digits.length!== 14 && digits.length!== 18 && digits.length!== 20 && digits.length!== 24) return null;
+if (digits.length!== 8 && digits.length!== 12 && digits.length!== 13 && digits.length!== 14 && digits.length!== 18 && digits.length!== 20 && digits.length!== 22 && digits.length!== 24) return null;
 return digits;
 }
 
@@ -188,6 +188,9 @@ const head = code.slice(0, 13);
 if (head.startsWith('491') && code[13] === '0') return { kind: '雑誌コード（価格アドオン付き）', detail: '定期刊行物（雑誌）のコードに、本体価格のアドオンコードが続いた形式です。' };
 return { kind: '18桁コード', detail: '' };
 }
+if ((code.length === 22 || code.length === 24) && code.startsWith('92')) {
+return { kind: '値引きコード（GS1-128）', detail: '92＋区分（1=値引・2=割引・3=価格変更）＋プライスチェックデジット＋値＋元のJAN13桁＋チェックデジットの形式です。区分2（割引）は実物で確認済み、区分1・3の解釈は仕様書の区分名からの推定です。' };
+}
 if (code.length === 24) {
 const tail = classifyJanCode(code.slice(11));
 if (tail.kind.includes('インストア')) return { kind: '値引きコード（24桁）', detail: 'イオン北海道の値引きラベルで、値引き日（4桁）・値引き処理種別コード（7桁）・元のインストアコード13桁を組み合わせた形式です。' };
@@ -245,6 +248,7 @@ return { kind: '不明', detail: '' };
 export function parseJanCode(text) {
 const jan = normalizeJanInput(text);
 if (!jan) return null;
+if ((jan.length === 22 || jan.length === 24) && jan.startsWith('92')) return { jan, checkDigitOk: isValidJanCheckDigit(jan.slice(-14, -1)) };
 if (jan.length === 24) return { jan, checkDigitOk: isValidJanCheckDigit(jan.slice(11)) };
 if (jan.length === 20 || jan.length === 18) return { jan, checkDigitOk: isValidJanCheckDigit(jan.slice(0, 13)) };
 return { jan, checkDigitOk: isValidJanCheckDigit(jan)};
@@ -300,8 +304,41 @@ export function decodeInstoreCode(jan) {
 const code = String(jan ?? '');
 // A failed check digit means some digit is wrong, so any embedded
 // price read from the digits would be a guess presented as fact.
-const checkTarget = code.length === 20 ? code.slice(0, 13) : code.length === 24 ? code.slice(11) : code;
-if ((code.length === 12 || code.length === 13 || code.length === 20 || code.length === 24) && !isValidJanCheckDigit(checkTarget)) return null;
+const isGs1Discount = (code.length === 22 || code.length === 24) && code.startsWith('92');
+const checkTarget = isGs1Discount ? code.slice(-14, -1) : code.length === 20 ? code.slice(0, 13) : code.length === 24 ? code.slice(11) : code;
+if ((code.length === 12 || code.length === 13 || code.length === 20 || code.length === 22 || code.length === 24) && !isValidJanCheckDigit(checkTarget)) return null;
+if (isGs1Discount) {
+// GS1-128 discount label: 92 + kind (1=値引 yen off, 2=割引 percent
+// off, 3=価格変更 new price) + price check digit + value (4 or 6
+// digits) + base JAN-13 + check digit. Kind 2 confirmed from a real
+// label (922900001002844233027851: 10% off 278 yen = 250 yen);
+// kinds 1 and 3 are inferred from the spec's kind names.
+const kindDigit = code[2];
+const value = Number(code.slice(4, code.length - 14));
+const baseJan = code.slice(-14, -1);
+const baseKind = classifyJanCode(baseJan).kind;
+const basePrice = baseKind.includes('インストア') ? Number(baseJan.slice(8, 12)) || null : null;
+const discountKind = kindDigit === '1' ? '値引' : kindDigit === '2' ? '割引' : kindDigit === '3' ? '価格変更' : null;
+if (!discountKind || !value) return null;
+let finalPrice = null;
+if (basePrice) {
+if (kindDigit === '2') finalPrice = Math.round(basePrice * (100 - value) / 100);
+else if (kindDigit === '1') finalPrice = Math.max(basePrice - value, 0);
+else finalPrice = value;
+}
+return {
+isDiscountLabel: true,
+gs1Discount: true,
+discountKind,
+discountRate: kindDigit === '2' ? value : null,
+discountAmount: kindDigit === '1' ? value : null,
+newPrice: kindDigit === '3' ? value : null,
+estimated: kindDigit !== '2',
+baseJan,
+basePrice,
+finalPrice
+};
+}
 if (code.length === 24) {
 // Layout confirmed from an Aeon Hokkaido label photo, printed as
 // "1206 3896715 2710018801688": discount date (MMDD) + discount
@@ -1942,6 +1979,7 @@ if (cache && cache[jan]) {
 }
 if (jan.length === 18) return lookupJan(jan.slice(0, 13), options);
 if (jan.length === 20 && classifyJanCode(jan.slice(0, 13)).kind.startsWith('通常のJAN')) return lookupJan(jan.slice(0, 13), options);
+if ((jan.length === 22 || jan.length === 24) && jan.startsWith('92') && classifyJanCode(jan.slice(-14, -1)).kind.startsWith('通常のJAN')) return lookupJan(jan.slice(-14, -1), options);
 
 let result = null;
 if (jan.length === 13 && jan.startsWith('278')) {
@@ -1966,7 +2004,7 @@ if (cache) cache[jan] = pmdaResult;
 return pmdaResult;
 }
 }
-if (jan.length === 20 || jan.length === 24 || (jan.length === 13 && jan.startsWith('192')) || classifyJanCode(jan).kind.includes('インストア')) return null;
+if (jan.length === 20 || jan.length === 22 || jan.length === 24 || (jan.length === 13 && jan.startsWith('192')) || classifyJanCode(jan).kind.includes('インストア')) return null;
 
 let retailTransientError = false;
 const isIsbn = jan.length === 13 && (jan.startsWith('978') || jan.startsWith('979'));

@@ -208,7 +208,11 @@ async function processJanLookup(message, parsed) {
   const discount = decodeInstoreCode(parsed.jan);
   if (discount?.isDiscountLabel) {
     const base = result.price?.median;
-    embed.addFields({ name: '値引き', value: discount.discountRate + '%引き' + (base ? '（割引後 約' + Math.round(base * (100 - discount.discountRate) / 100).toLocaleString('ja-JP') + '円）' : ''), inline: true });
+    let value;
+    if (discount.discountRate) value = discount.discountRate + '%引き' + (base ? '（割引後 約' + Math.round(base * (100 - discount.discountRate) / 100).toLocaleString('ja-JP') + '円）' : '');
+    else if (discount.discountAmount) value = discount.discountAmount.toLocaleString('ja-JP') + '円引き（推定）' + (base ? '（割引後 約' + Math.max(base - discount.discountAmount, 0).toLocaleString('ja-JP') + '円）' : '');
+    else value = '新価格 約' + discount.newPrice.toLocaleString('ja-JP') + '円（推定）';
+    embed.addFields({ name: '値引き', value, inline: true });
   }
   if (data.description) embed.setDescription(data.description);
   if (data.imageUrl) embed.setImage(data.imageUrl);
@@ -1121,7 +1125,15 @@ function buildJanInfoFields(jan, makerInfo = null) {
     fields.push({ name: '本体価格', value: '約' + book.price.toLocaleString('ja-JP') + '円', inline: true });
   }
   const decoded = decodeInstoreCode(jan);
-  if (decoded?.isDiscountLabel && decoded.basePrice && decoded.discountRate) {
+  if (decoded?.gs1Discount) {
+    const est = decoded.estimated ? '（区分の解釈は推定）' : '';
+    const what = decoded.discountRate ? decoded.discountRate + '%引き'
+      : decoded.discountAmount ? decoded.discountAmount.toLocaleString('ja-JP') + '円引き'
+      : '新価格 約' + decoded.newPrice.toLocaleString('ja-JP') + '円';
+    const from = decoded.basePrice ? '元の価格 約' + decoded.basePrice.toLocaleString('ja-JP') + '円 → ' : '元のJAN ' + decoded.baseJan + ' → ';
+    const to = decoded.finalPrice ? '約' + decoded.finalPrice.toLocaleString('ja-JP') + '円' : what;
+    fields.push({ name: '値引き内容（' + decoded.discountKind + '）', value: from + what + (decoded.finalPrice ? 'で ' + to : '') + est + '（税抜きか税込かはバーコードからは分かりません）', inline: false });
+  } else if (decoded?.isDiscountLabel && decoded.basePrice && decoded.discountRate) {
     fields.push({ name: '値引き内容（推定）', value: '元の価格 約' + decoded.basePrice.toLocaleString('ja-JP') + '円 → ' + decoded.discountRate + '%引きで 約' + decoded.finalPrice.toLocaleString('ja-JP') + '円' + (decoded.discountTypeCode ? '（値引き処理種別コード ' + decoded.discountTypeCode + (decoded.discountDate ? '、値引き日 ' + decoded.discountDate : '') + '）' : '（税抜きか税込かはバーコードからは分かりません）'), inline: false });
   } else if (decoded?.isDiscountLabel && decoded.basePrice) {
     fields.push({ name: '値引き内容（推定）', value: '元の価格 約' + decoded.basePrice.toLocaleString('ja-JP') + '円（値引き処理種別コード ' + (decoded.discountTypeCode ?? '不明') + ' の割引率は未登録' + (decoded.discountDate ? '、値引き日 ' + decoded.discountDate : '') + '）', inline: false });
