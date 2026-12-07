@@ -133,6 +133,7 @@ export const config = {
   printerMonitorEnabled: boolEnv('PRINTER_MONITOR_ENABLED', true),
   printerMonitorIntervalMs: intEnv('PRINTER_MONITOR_INTERVAL_MS', 5000),
   printerMonitorFailureThreshold: intEnv('PRINTER_MONITOR_FAILURE_THRESHOLD', 3),
+  printerMonitorOfflineGraceMs: nonNegativeIntEnv('PRINTER_MONITOR_OFFLINE_GRACE_MS', 600000),
   printerMonitorPostPrintPauseMs: intEnv('PRINTER_MONITOR_POST_PRINT_PAUSE_MS', 5000),
   memberJoinPrintEnabled: boolEnv('MEMBER_JOIN_PRINT_ENABLED', true),
   oposStatusEnabled: boolEnv('OPOS_STATUS_ENABLED', false),
