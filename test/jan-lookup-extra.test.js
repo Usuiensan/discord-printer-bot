@@ -238,4 +238,12 @@ test('brand is decided by majority vote across hits', () => {
     { name: 'Meta Quest 2 128GB', brand: 'Meta', price: 38000 }
   ];
   assert.equal(buildResult('0815820022695', hits, 'Yahoo!ショッピング').maker, 'Meta');
+  const lone = [
+    { name: 'Meta Quest 2 128GB ライトグレー', brand: '', price: 36139 },
+    { name: 'Meta Quest 2 128GB', brand: 'FUJIFILM', price: 37000 },
+    { name: 'Meta Quest 2 128GB', brand: '', price: 38000 },
+    { name: 'Meta Quest 2 128GB', brand: '', price: 39000 },
+    { name: 'Meta Quest 2 128GB', brand: '', price: 40000 }
+  ];
+  assert.equal(buildResult('0815820022695', lone, 'Yahoo!ショッピング').maker, 'Meta');
 });
