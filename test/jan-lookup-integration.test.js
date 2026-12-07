@@ -64,7 +64,7 @@ test('single 100-yen shop price keeps exact 108/110 yen and displays both excl a
   assert.match(priceText(result), /税抜100円 \/ 税込110円（税10%）/);
 });
 
-test('brick-and-mortar retail wins over noisy mall listings for name and price', () => {
+test('reference price combines brick-and-mortar retail and online mall', () => {
   const result = mergeSourceResults('4902777238333', [
     {
       source: 'イオンネットスーパー',
@@ -83,9 +83,9 @@ test('brick-and-mortar retail wins over noisy mall listings for name and price',
   assert.equal(result.source, 'イオンネットスーパー');
   assert.equal(result.name, '明治 果汁グミ ぶどう 54g');
   assert.equal(result.maker, '明治');
-  assert.equal(result.price.median, 148);
+  assert.equal(result.price.median, 180);
   assert.equal(result.price.taxRate, 8);
-  assert.equal(result.price.source, 'イオンネットスーパー');
+  assert.equal(result.price.source, '実店舗＋ネット（イオンネットスーパー・Yahoo!ショッピング）');
 });
 
 test('used mall listing misregistered brand never pollutes Meta Quest 2 result', async () => {
