@@ -34,6 +34,26 @@ const bareGtinMatch = raw.replace(/[\s\-‐ー]/g, '').match(/^([0-2]\d{13})(?:1
 if (bareGtinMatch && isValidJanCheckDigit(bareGtinMatch[1])) return bareGtinMatch[1];
 const digits = raw.replace(/[\s\-‐ー]/g, '');
 if (!/^\d+$/.test(digits)) return null;
+// Keyboard-emulator barcode readers sometimes drop the final check
+// digit. Restore it when the remaining digits validate on their own:
+// 92-form discount labels (21/23 digits, embedded JAN-13 intact),
+// 20-digit discount labels (19 digits, head JAN-13 intact; the final
+// digit is the GS1 check over the whole code), and the Aeon Hokkaido
+// printed form (23 digits, embedded in-store code missing its check).
+if ((digits.length === 21 || digits.length === 23) && digits.startsWith('92') && isValidJanCheckDigit(digits.slice(-13))) {
+return digits + gs1CheckDigit(digits);
+}
+if (digits.length === 19 && isValidJanCheckDigit(digits.slice(0, 13))) {
+return digits + gs1CheckDigit(digits);
+}
+if (digits.length === 23 && !digits.startsWith('92')) {
+const month = Number(digits.slice(0, 2));
+const day = Number(digits.slice(2, 4));
+const base = digits.slice(11) + gs1CheckDigit(digits.slice(11));
+if (month >= 1 && month <= 12 && day >= 1 && day <= 31 && classifyJanCode(base).kind.includes('インストア')) {
+return digits + gs1CheckDigit(digits.slice(11));
+}
+}
 if (digits.length!== 8 && digits.length!== 12 && digits.length!== 13 && digits.length!== 14 && digits.length!== 18 && digits.length!== 20 && digits.length!== 22 && digits.length!== 24) return null;
 return digits;
 }
