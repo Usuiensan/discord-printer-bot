@@ -114,7 +114,7 @@ test('all sources are queried in parallel and brave wins when yahoo and rakuten 
   assert.match(result.name, /果汁グミ/);
 });
 
-test('maker is guessed from the leading token when the source has no brand', async () => {
+test('maker is not guessed from the name when the source has no brand', async () => {
   const { buildResult, guessMakerFromName } = await import('../src/janLookup.js');
   assert.equal(guessMakerFromName('明治 果汁グミゴールドキウイ 47g'), '明治');
   assert.equal(guessMakerFromName('果汁グミ'), '');
@@ -122,7 +122,7 @@ test('maker is guessed from the leading token when the source has no brand', asy
   const result = buildResult('4902777238333', [{
     name: '明治 果汁グミゴールドキウイ 47g', price: 158, brand: '', productBrand: '', imageUrl: '', url: ''
   }], 'Brave検索');
-  assert.equal(result.maker, '明治');
+  assert.equal(result.maker, '不明');
 });
 
 test('open food facts is the final fallback and fills the maker', async () => {
