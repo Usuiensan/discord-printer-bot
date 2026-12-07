@@ -537,6 +537,9 @@ const waitRetailSlots = {
   sundrug: createThrottle(1000),
   tsuruha: createThrottle(1000),
   cainz: createThrottle(1000),
+  aeonShop: createThrottle(1000),
+  seiyu: createThrottle(1000),
+  izumi: createThrottle(1000),
   bravePage: createThrottle(1000)
 };
 
@@ -848,12 +851,18 @@ export function parseOgProductHtml(html, jan, url) {
   let name = decodeHtmlEntities(metaContent(html, 'og:title') ||
     text.match(/itemprop="name"[^>]*>([^<]+)/)?.[1] ||
     text.match(/<title>([^<]+)<\/title>/i)?.[1] || '');
+  if (/ゆめデリバリー/.test(name)) {
+    name = decodeHtmlEntities(text.match(/<title>([^<]+)<\/title>/i)?.[1] || '')
+      .replace(/^.*?ネットスーパー/, '').replace(/:\s*[^:]+$/, '');
+  }
   name = name.replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCodePoint(parseInt(h, 16)))
     .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)));
-  name = name.replace(/^【カインズ】/, '').split(/\s*[-–—|]\s*(?:メーカー別|通販|ホームセンター)/)[0].replace(/\s+/g, ' ').trim();
+  name = name.replace(/^【カインズ】/, '').split(/\s*[-–—|｜]\s*(?:メーカー別|通販|ホームセンター|西友|楽天)/)[0].replace(/\s+/g, ' ').trim();
   if (!name) return [];
-  const price = Number(text.match(/"price"\s*:\s*"?([0-9,]+)/)?.[1]?.replace(/,/g, '') ||
-    text.match(/itemprop="price"[^>]*content="([0-9,]+)"/)?.[1]?.replace(/,/g, '') || 0) || null;
+  const priceRaw = text.match(/"final_price"\s*:\s*"?([0-9,.]+)/)?.[1] ||
+    text.match(/"price"\s*:\s*"?([0-9,]+)/)?.[1] ||
+    text.match(/itemprop="price"[^>]*content="([0-9,]+)"/)?.[1] || '';
+  const price = priceRaw ? Math.round(Number(priceRaw.replace(/,/g, ''))) || null : null;
   return [{ name, price, brand: '', productBrand: '', imageUrl: metaContent(html, 'og:image'), url }];
 }
 export async function fetchTsuruhaJan(jan, fetchTextFn = null) {
@@ -875,6 +884,30 @@ export async function fetchCainzJan(jan, fetchTextFn = null) {
     if (/HTTP 404/.test(String(error?.message ?? error))) return [];
     throw error;
   }
+}
+async function fetchOgRetailJan(jan, fetchTextFn, slot, url) {
+  if (jan.length !== 13) return [];
+  await slot();
+  try {
+    return parseOgProductHtml(await fetchTextLimited(url, fetchTextFn), jan, url);
+  } catch (error) {
+    if (/HTTP 404/.test(String(error?.message ?? error))) return [];
+    throw error;
+  }
+}
+// おうちでイオン: product URL is <14-digit store code><JAN>.html
+export function fetchAeonShopJan(jan, fetchTextFn = null) {
+  const store = '01050000017340';
+  return fetchOgRetailJan(jan, fetchTextFn, waitRetailSlots.aeonShop,
+    'https://shop.aeon.com/netsuper/' + store + '/' + store + jan + '.html');
+}
+export function fetchSeiyuJan(jan, fetchTextFn = null) {
+  return fetchOgRetailJan(jan, fetchTextFn, waitRetailSlots.seiyu,
+    'https://netsuper.rakuten.co.jp/seiyu/item/' + jan + '/');
+}
+export function fetchIzumiJan(jan, fetchTextFn = null) {
+  return fetchOgRetailJan(jan, fetchTextFn, waitRetailSlots.izumi,
+    'https://delivery.youmetown.com/shop/g/g' + jan + '/');
 }
 
 export function parseBraveResults(json, jan) {
@@ -1565,7 +1598,10 @@ if (!result?.price && jan.length === 13 && (options.retailEnabled ?? false)) {
     ['アスクル', fetchAskulJan],
     ['サンドラッグ', fetchSundrugJan],
     ['ツルハドラッグ', fetchTsuruhaJan],
-    ['カインズ', fetchCainzJan]
+    ['カインズ', fetchCainzJan],
+    ['イオンネットスーパー', fetchAeonShopJan],
+    ['西友ネットスーパー', fetchSeiyuJan],
+    ['ゆめデリバリー', fetchIzumiJan]
   ];
   const settled = await Promise.all(retailSources.map(async ([source, fetcher]) => {
     try { return { source, hits: await fetcher(jan, fetchTextFn) }; }
