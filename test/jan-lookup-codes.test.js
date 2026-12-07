@@ -207,7 +207,7 @@ test('92-form Code 128 discount label decodes kind, value and base JAN', async (
   assert.equal(newPrice.discountKind, '価格変更');
   assert.equal(newPrice.newPrice, 198);
   assert.equal(newPrice.finalPrice, 198);
-  assert.equal(newPrice.estimated, true);
+  assert.equal(newPrice.estimated, false);
 });
 
 test('26-digit Beisia markdown code decodes', async () => {
@@ -244,4 +244,23 @@ test('S-company sales-deadline JAN-13 is distinguished by constrained fields', a
   assert.equal(unknown.departmentCode, '99');
   // Real in-store sample does not match (round digit 8).
   assert.equal(decodeSCompanyCode('2710018801688'), null);
+});
+
+test('22-digit JAN+kind+value discount label decodes (real samples)', async () => {
+  const { decodeInstoreCode, classifyJanCode, parseJanCode } = await import('../src/janLookup.js');
+  const percent = decodeInstoreCode('4901737832147030000502');
+  assert.equal(percent.baseJan, '4901737832147');
+  assert.equal(percent.discountRate, 50);
+  assert.equal(percent.estimated, true);
+  const yen = decodeInstoreCode('4903080211532010000968');
+  assert.equal(yen.discountAmount, 96);
+  assert.equal(classifyJanCode('4901737832147030000502').kind, '値引きコード（22桁）');
+  assert.equal(parseJanCode('4901737832147030000502').checkDigitOk, true);
+});
+
+test('8-digit 99 discount code decodes (real samples)', async () => {
+  const { decodeInstoreCode, classifyJanCode, parseJanCode } = await import('../src/janLookup.js');
+  assert.equal(decodeInstoreCode('99200040').discountRate, 40);
+  assert.equal(classifyJanCode('99200040').kind, '割引コード（8桁）');
+  assert.equal(parseJanCode('99200040').checkDigitOk, true);
 });

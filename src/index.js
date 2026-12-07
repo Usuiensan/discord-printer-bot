@@ -34,7 +34,7 @@ import { createPrintBatcher } from './printBatcher.js';
 import { isOwnBotMessage } from './messageFilters.js';
 import { withErrorMention, withSilentFlags } from './discordMessageOptions.js';
 import { acknowledgeSlotInteraction, buildSlotMessage, drawSlot } from './slot.js';
-import { buildJanEmbedData, buildJanLabelBytes, classifyJanCode, decodeBookCode, decodeInstoreCode, decodeMagazineCode, expectedCheckDigit, gs1CheckDigit, gs1Country, fetchMakerOwner, formatJanReply, isValidGs1CheckDigit, isValidJanCheckDigit, loadJanCache, lookupJan, makerCodeOf, parseJanCodes, saveJanCache } from './janLookup.js';
+import { buildJanEmbedData, buildJanLabelBytes, classifyJanCode, decodeBookCode, decodeInstoreCode, decodeMagazineCode, expectedCheckDigit, gs1CheckDigit, gs1Country, fetchMakerOwner, formatJanReply, isDiscountCode8, isJanPlusDiscount22, isValidGs1CheckDigit, isValidJanCheckDigit, loadJanCache, lookupJan, makerCodeOf, parseJanCodes, saveJanCache } from './janLookup.js';
 import { ensureDrugPriceIndex } from './drugPrice.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -1103,10 +1103,11 @@ async function registerCommands(readyClient) {
 function buildJanInfoFields(jan, makerInfo = null) {
   const cls = classifyJanCode(jan);
   const is92 = (jan.length === 22 || jan.length === 24) && jan.startsWith('92');
-  const wholeCheck = is92 || jan.length === 26;
+  const wholeCheck = is92 || jan.length === 26 || isJanPlusDiscount22(jan);
   const checkTarget = jan.length === 24 && !is92 ? jan.slice(11) : jan.length === 20 || jan.length === 18 ? jan.slice(0, 13) : jan;
   const ok = is92 ? isValidGs1CheckDigit(jan) && isValidJanCheckDigit(jan.slice(-14, -1))
     : jan.length === 26 ? isValidGs1CheckDigit(jan) && isValidJanCheckDigit(jan.slice(0, 13))
+    : isJanPlusDiscount22(jan) || isDiscountCode8(jan) ? true
     : isValidJanCheckDigit(checkTarget);
   const expected = wholeCheck ? gs1CheckDigit(jan.slice(0, -1)) : expectedCheckDigit(checkTarget);
   const fields = [
@@ -1136,7 +1137,7 @@ function buildJanInfoFields(jan, makerInfo = null) {
       : decoded.newPrice ? '新価格 約' + decoded.newPrice.toLocaleString('ja-JP') + '円'
       : decoded.finalPrice ? '見切り価格 約' + decoded.finalPrice.toLocaleString('ja-JP') + '円'
       : '割引率未登録（種別コード ' + (decoded.discountTypeCode ?? '不明') + '）';
-    fields.push({ name: '元JAN', value: decoded.baseJan, inline: true });
+    if (decoded.baseJan) fields.push({ name: '元JAN', value: decoded.baseJan, inline: true });
     fields.push({ name: decoded.discountKind ?? '値引き', value: what + (decoded.estimated ? '（推定）' : ''), inline: true });
     if (decoded.basePrice && decoded.finalPrice) {
       fields.push({ name: '価格', value: '約' + decoded.basePrice.toLocaleString('ja-JP') + '円 → 約' + decoded.finalPrice.toLocaleString('ja-JP') + '円', inline: true });

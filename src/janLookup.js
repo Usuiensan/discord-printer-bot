@@ -245,6 +245,23 @@ weekday: '月火水木金土日'[weekday - 1] + '曜日'
 };
 }
 
+// 22-digit discount label seen in 51 real samples (ys223 blog photos):
+// JAN-13 + kind 2 (01/81 = yen off, 03/83 = percent off, estimated)
+// + value 6 + GS1 check digit over the whole code.
+export function isJanPlusDiscount22(code) {
+return /^\d{22}$/.test(code ?? '')
+&& isValidJanCheckDigit(code.slice(0, 13))
+&& ['01', '03', '81', '83'].includes(code.slice(13, 15))
+&& Number(code.slice(15, 21)) > 0
+&& isValidGs1CheckDigit(code);
+}
+
+// 8-digit Code 128 discount code: 99 + kind 1 + 000 + rate 2
+// (99200040 = 40% off, estimated from 7 real samples; no check digit).
+export function isDiscountCode8(code) {
+return /^99[12]000(10|20|30|40|50)$/.test(code ?? '');
+}
+
 export function classifyJanCode(jan) {
 const code = String(jan ?? '');
 if (code.length === 18) {
@@ -253,7 +270,10 @@ if (head.startsWith('491') && code[13] === '0') return { kind: '雑誌コード�
 return { kind: '18桁コード', detail: '' };
 }
 if ((code.length === 22 || code.length === 24) && code.startsWith('92')) {
-return { kind: '値引きコード（92形式・Code 128）', detail: '区分2（割引）は実物確認済み。区分1・3の解釈は推定です。' };
+return { kind: '値引きコード（92形式・Code 128）', detail: '区分2（割引）・区分3（価格変更）は実物で確認済み。区分1の解釈は推定です。' };
+}
+if (isJanPlusDiscount22(code)) {
+return { kind: '値引きコード（22桁）', detail: 'JAN13桁＋種別2桁＋値6桁＋C/D。種別03/83は%引き、01/81は円引きと推定します。' };
 }
 if (code.length === 26) {
 return { kind: '見切りコード（26桁）', detail: 'インストア13桁＋消費期限月日・時刻＋見切りフラグ＋見切り価格＋C/D。実物未確認です。' };
@@ -306,6 +326,7 @@ if (inner.kind.includes('インストア')) return { kind: 'インストアコ�
 return { kind: 'UPC-A（海外商品）', detail: '北米の商品コード（UPC-A）の可能性があります。' };
 }
 if (code.length === 8) {
+if (isDiscountCode8(code)) return { kind: '割引コード（8桁）', detail: '99＋区分＋000＋率2桁の割引コードと推定します。' };
 const n2 = Number(code.slice(0, 2));
 if (n2 === 45 || n2 === 49) return { kind: '通常のJAN（8桁）', detail: '主に小型商品に付ける短い商品コードです。' };
 if (code[0] === '0' || code[0] === '2') return { kind: 'RCN（制限流通番号・インストアコード）', detail: '0または2で始まる8桁GTINはRCN（Restricted Circulation Number）で、採番した会社の管理下で内部流通専用に使う番号です。2〜7桁目は自由採番のため、メーカー商品名は引けません。' };
@@ -319,6 +340,8 @@ const jan = normalizeJanInput(text);
 if (!jan) return null;
 if ((jan.length === 22 || jan.length === 24) && jan.startsWith('92')) return { jan, checkDigitOk: isValidGs1CheckDigit(jan) && isValidJanCheckDigit(jan.slice(-14, -1)) };
 if (jan.length === 26) return { jan, checkDigitOk: isValidGs1CheckDigit(jan) && isValidJanCheckDigit(jan.slice(0, 13)) };
+if (isJanPlusDiscount22(jan)) return { jan, checkDigitOk: true };
+if (isDiscountCode8(jan)) return { jan, checkDigitOk: true };
 if (jan.length === 24) return { jan, checkDigitOk: isValidJanCheckDigit(jan.slice(11)) };
 if (jan.length === 20 || jan.length === 18) return { jan, checkDigitOk: isValidJanCheckDigit(jan.slice(0, 13)) };
 return { jan, checkDigitOk: isValidJanCheckDigit(jan)};
@@ -375,8 +398,28 @@ const code = String(jan ?? '');
 // A failed check digit means some digit is wrong, so any embedded
 // price read from the digits would be a guess presented as fact.
 const isGs1Discount = (code.length === 22 || code.length === 24) && code.startsWith('92');
-const checkTarget = isGs1Discount ? code.slice(-14, -1) : code.length === 20 || code.length === 26 ? code.slice(0, 13) : code.length === 24 ? code.slice(11) : code;
+const checkTarget = isGs1Discount ? code.slice(-14, -1) : code.length === 20 || code.length === 22 || code.length === 26 ? code.slice(0, 13) : code.length === 24 ? code.slice(11) : code;
 if ((code.length === 12 || code.length === 13 || code.length === 20 || code.length === 22 || code.length === 24 || code.length === 26) && !isValidJanCheckDigit(checkTarget)) return null;
+if (isDiscountCode8(code)) {
+return { isDiscountLabel: true, discountKind: '割引', estimated: true, baseJan: null, basePrice: null, discountRate: Number(code.slice(6, 8)), finalPrice: null };
+}
+if (isJanPlusDiscount22(code)) {
+const baseJan = code.slice(0, 13);
+const kind = code.slice(13, 15);
+const value = Number(code.slice(15, 21));
+const percent = kind === '03' || kind === '83';
+const basePrice = classifyJanCode(baseJan).kind.includes('インストア') ? Number(baseJan.slice(8, 12)) || null : null;
+return {
+isDiscountLabel: true,
+discountKind: percent ? '割引' : '値引',
+estimated: true,
+baseJan,
+basePrice,
+discountRate: percent ? value : null,
+discountAmount: percent ? null : value,
+finalPrice: basePrice ? (percent ? Math.round(basePrice * (100 - value) / 100) : Math.max(basePrice - value, 0)) : null
+};
+}
 if (code.length === 26) {
 // Beisia markdown Code 128 (GS1 DataBar report company B): in-store 13 +
 // expiry month 2 + day 2 + expiry hour 2 + markdown flag 2 +
@@ -420,7 +463,7 @@ discountKind,
 discountRate: kindDigit === '2' ? value : null,
 discountAmount: kindDigit === '1' ? value : null,
 newPrice: kindDigit === '3' ? value : null,
-estimated: kindDigit !== '2',
+estimated: kindDigit === '1',
 baseJan,
 basePrice,
 finalPrice
@@ -2068,6 +2111,7 @@ if (cache && cache[jan]) {
 if (jan.length === 18) return lookupJan(jan.slice(0, 13), options);
 if (jan.length === 20 && classifyJanCode(jan.slice(0, 13)).kind.startsWith('通常のJAN')) return lookupJan(jan.slice(0, 13), options);
 if ((jan.length === 22 || jan.length === 24) && jan.startsWith('92') && classifyJanCode(jan.slice(-14, -1)).kind.startsWith('通常のJAN')) return lookupJan(jan.slice(-14, -1), options);
+if (isJanPlusDiscount22(jan) && classifyJanCode(jan.slice(0, 13)).kind.startsWith('通常のJAN')) return lookupJan(jan.slice(0, 13), options);
 
 let result = null;
 if (jan.length === 13 && jan.startsWith('278')) {
@@ -2092,7 +2136,7 @@ if (cache) cache[jan] = pmdaResult;
 return pmdaResult;
 }
 }
-if (jan.length === 20 || jan.length === 22 || jan.length === 24 || jan.length === 26 || (jan.length === 13 && jan.startsWith('192')) || classifyJanCode(jan).kind.includes('インストア')) return null;
+if (jan.length === 20 || jan.length === 22 || jan.length === 24 || jan.length === 26 || isDiscountCode8(jan) || (jan.length === 13 && jan.startsWith('192')) || classifyJanCode(jan).kind.includes('インストア')) return null;
 
 let retailTransientError = false;
 const isIsbn = jan.length === 13 && (jan.startsWith('978') || jan.startsWith('979'));
