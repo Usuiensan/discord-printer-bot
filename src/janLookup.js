@@ -905,10 +905,6 @@ export function fetchSeiyuJan(jan, fetchTextFn = null) {
   return fetchOgRetailJan(jan, fetchTextFn, waitRetailSlots.seiyu,
     'https://netsuper.rakuten.co.jp/seiyu/item/' + jan + '/');
 }
-export function fetchIzumiJan(jan, fetchTextFn = null) {
-  return fetchOgRetailJan(jan, fetchTextFn, waitRetailSlots.izumi,
-    'https://delivery.youmetown.com/shop/g/g' + jan + '/');
-}
 
 export function parseBraveResults(json, jan) {
 const results = Array.isArray(json?.web?.results) ? json.web.results : [];
@@ -1600,8 +1596,7 @@ if (!result?.price && jan.length === 13 && (options.retailEnabled ?? false)) {
     ['ツルハドラッグ', fetchTsuruhaJan],
     ['カインズ', fetchCainzJan],
     ['イオンネットスーパー', fetchAeonShopJan],
-    ['西友ネットスーパー', fetchSeiyuJan],
-    ['ゆめデリバリー', fetchIzumiJan]
+    ['西友ネットスーパー', fetchSeiyuJan]
   ];
   const settled = await Promise.all(retailSources.map(async ([source, fetcher]) => {
     try { return { source, hits: await fetcher(jan, fetchTextFn) }; }
