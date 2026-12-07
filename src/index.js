@@ -1101,7 +1101,7 @@ function buildJanInfoFields(jan, makerInfo = null) {
     { name: 'コード種別', value: cls.kind, inline: true }
   ];
   const country = gs1Country(jan);
-  if (country && country !== '日本') {
+  if (country && country !== '日本' && !/(インストア|値引き|RCN|NON-PLU)/.test(cls.kind)) {
     fields.push({ name: '発行国（GS1）', value: country, inline: true });
   }
   const magazine = decodeMagazineCode(jan);
