@@ -1161,7 +1161,7 @@ async function handleJanPrintButton(interaction) {
   try {
     const cache = await ensureJanCache();
     let result = cache[jan] ?? null;
-    if (result?.source?.startsWith('Gemini') || (result && !result.price && result.lookupVersion !== 2)) {
+    if (result?.source?.startsWith('Gemini') || (result && result.lookupVersion !== 3 && result.source !== '手動登録')) {
       delete cache[jan];
       result = null;
     }
