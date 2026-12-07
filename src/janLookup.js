@@ -28,6 +28,10 @@ if (aiMatch) return aiMatch[1];
 // optionally followed by more AIs (17 expiry, 10 lot, ...).
 const scannerMatch = raw.replace(/[\s\-‐ー]/g, '').match(/^01(\d{14})/);
 if (scannerMatch && isValidJanCheckDigit(scannerMatch[1])) return scannerMatch[1];
+// GTIN-14 with the AI 01 omitted but trailing AIs kept, e.g.
+// 0498749730320217270331 (expiry) or ...10LOT123.
+const bareGtinMatch = raw.replace(/[\s\-‐ー]/g, '').match(/^([0-2]\d{13})(?:17\d{6}|10.+)$/);
+if (bareGtinMatch && isValidJanCheckDigit(bareGtinMatch[1])) return bareGtinMatch[1];
 const digits = raw.replace(/[\s\-‐ー]/g, '');
 if (!/^\d+$/.test(digits)) return null;
 if (digits.length!== 8 && digits.length!== 12 && digits.length!== 13 && digits.length!== 14 && digits.length!== 18 && digits.length!== 20 && digits.length!== 24) return null;
