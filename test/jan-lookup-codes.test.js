@@ -149,3 +149,32 @@ test('overseas EAN codes show the issuing country', async () => {
   assert.equal(gs1Country('8801234567890'), '韓国');
   assert.equal(gs1Country('9784072966969'), null);
 });
+
+test('GS1-128 discount label (92 prefix) decodes kind, value and base JAN', async () => {
+  const { decodeInstoreCode, classifyJanCode, parseJanCode } = await import('../src/janLookup.js');
+  // Real label: 92 + 2 (割引) + 9 + 000010 (10%) + 0284423302785 (278 yen) + 1
+  const decoded = decodeInstoreCode('922900001002844233027851');
+  assert.equal(decoded.discountKind, '割引');
+  assert.equal(decoded.discountRate, 10);
+  assert.equal(decoded.baseJan, '0284423302785');
+  assert.equal(decoded.basePrice, 278);
+  assert.equal(decoded.finalPrice, 250);
+  assert.equal(decoded.estimated, false);
+  assert.equal(classifyJanCode('922900001002844233027851').kind, '値引きコード（GS1-128）');
+  assert.equal(parseJanCode('922900001002844233027851').checkDigitOk, true);
+  // 4-digit value form (22 digits total)
+  const short = decodeInstoreCode('9229001002844233027851');
+  assert.equal(short.discountRate, 10);
+  assert.equal(short.finalPrice, 250);
+  // Kind 1 (値引, yen off) and kind 3 (価格変更, new price) are inferred
+  const yenOff = decodeInstoreCode('921900005002844233027851');
+  assert.equal(yenOff.discountKind, '値引');
+  assert.equal(yenOff.discountAmount, 50);
+  assert.equal(yenOff.finalPrice, 228);
+  assert.equal(yenOff.estimated, true);
+  const newPrice = decodeInstoreCode('923900019802844233027851');
+  assert.equal(newPrice.discountKind, '価格変更');
+  assert.equal(newPrice.newPrice, 198);
+  assert.equal(newPrice.finalPrice, 198);
+  assert.equal(newPrice.estimated, true);
+});
