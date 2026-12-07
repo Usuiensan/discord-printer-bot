@@ -51,6 +51,20 @@ return total + digit * weight;
 return (10 - (sum % 10)) % 10 === check;
 }
 
+// GS1 check digit for any length: weights 3,1,3,1... from the rightmost
+// data digit. The 92-form discount label's final digit checks all 23
+// (or 21) preceding digits this way.
+export function gs1CheckDigit(dataDigits) {
+if (!/^\d+$/.test(dataDigits ?? '')) return null;
+const sum = [...dataDigits].reverse().reduce((total, ch, index) => total + Number(ch) * (index % 2 === 0 ? 3 : 1), 0);
+return (10 - (sum % 10)) % 10;
+}
+
+export function isValidGs1CheckDigit(code) {
+if (!/^\d{2,}$/.test(code ?? '')) return false;
+return gs1CheckDigit(code.slice(0, -1)) === Number(code.at(-1));
+}
+
 export function expectedCheckDigit(jan) {
 if (!/^\d{8}$|^\d{12}$|^\d{13}$|^\d{14}$/.test(jan ?? '')) return null;
 const digits = [...jan].map(Number);
@@ -248,7 +262,7 @@ return { kind: '不明', detail: '' };
 export function parseJanCode(text) {
 const jan = normalizeJanInput(text);
 if (!jan) return null;
-if ((jan.length === 22 || jan.length === 24) && jan.startsWith('92')) return { jan, checkDigitOk: isValidJanCheckDigit(jan.slice(-14, -1)) };
+if ((jan.length === 22 || jan.length === 24) && jan.startsWith('92')) return { jan, checkDigitOk: isValidGs1CheckDigit(jan) && isValidJanCheckDigit(jan.slice(-14, -1)) };
 if (jan.length === 24) return { jan, checkDigitOk: isValidJanCheckDigit(jan.slice(11)) };
 if (jan.length === 20 || jan.length === 18) return { jan, checkDigitOk: isValidJanCheckDigit(jan.slice(0, 13)) };
 return { jan, checkDigitOk: isValidJanCheckDigit(jan)};
