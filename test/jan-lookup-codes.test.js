@@ -209,3 +209,20 @@ test('92-form Code 128 discount label decodes kind, value and base JAN', async (
   assert.equal(newPrice.finalPrice, 198);
   assert.equal(newPrice.estimated, true);
 });
+
+test('26-digit markdown code (GS1 DataBar report, company B) decodes', async () => {
+  const { decodeInstoreCode, classifyJanCode, parseJanCode } = await import('../src/janLookup.js');
+  // Synthetic from the report layout (no real sample yet):
+  // in-store 2710018801688 + expiry 12/08 18h + flag 01 + price 0134 + CD 3
+  const code = '27100188016881208180101343';
+  assert.equal(classifyJanCode(code).kind, '見切りコード（26桁・Code 128）');
+  assert.equal(parseJanCode(code).checkDigitOk, true);
+  const decoded = decodeInstoreCode(code);
+  assert.equal(decoded.baseJan, '2710018801688');
+  assert.equal(decoded.basePrice, 168);
+  assert.equal(decoded.finalPrice, 134);
+  assert.equal(decoded.expiry, '12/08 18時');
+  assert.equal(decoded.estimated, true);
+  // Dropped final check digit is restored.
+  assert.equal(parseJanCode(code.slice(0, 25)).jan, code);
+});

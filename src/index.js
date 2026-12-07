@@ -1103,9 +1103,12 @@ async function registerCommands(readyClient) {
 function buildJanInfoFields(jan, makerInfo = null) {
   const cls = classifyJanCode(jan);
   const is92 = (jan.length === 22 || jan.length === 24) && jan.startsWith('92');
+  const wholeCheck = is92 || jan.length === 26;
   const checkTarget = jan.length === 24 && !is92 ? jan.slice(11) : jan.length === 20 || jan.length === 18 ? jan.slice(0, 13) : jan;
-  const ok = is92 ? isValidGs1CheckDigit(jan) && isValidJanCheckDigit(jan.slice(-14, -1)) : isValidJanCheckDigit(checkTarget);
-  const expected = is92 ? gs1CheckDigit(jan.slice(0, -1)) : expectedCheckDigit(checkTarget);
+  const ok = is92 ? isValidGs1CheckDigit(jan) && isValidJanCheckDigit(jan.slice(-14, -1))
+    : jan.length === 26 ? isValidGs1CheckDigit(jan) && isValidJanCheckDigit(jan.slice(0, 13))
+    : isValidJanCheckDigit(checkTarget);
+  const expected = wholeCheck ? gs1CheckDigit(jan.slice(0, -1)) : expectedCheckDigit(checkTarget);
   const fields = [
     { name: jan.length > 14 ? 'コード' : 'JAN', value: jan, inline: jan.length <= 14 },
     { name: 'コード種別', value: cls.kind, inline: true },
@@ -1131,6 +1134,7 @@ function buildJanInfoFields(jan, makerInfo = null) {
     const what = decoded.discountRate ? decoded.discountRate + '%引き'
       : decoded.discountAmount ? decoded.discountAmount.toLocaleString('ja-JP') + '円引き'
       : decoded.newPrice ? '新価格 約' + decoded.newPrice.toLocaleString('ja-JP') + '円'
+      : decoded.finalPrice ? '見切り価格 約' + decoded.finalPrice.toLocaleString('ja-JP') + '円'
       : '割引率未登録（種別コード ' + (decoded.discountTypeCode ?? '不明') + '）';
     fields.push({ name: '元JAN', value: decoded.baseJan, inline: true });
     fields.push({ name: decoded.discountKind ?? '値引き', value: what + (decoded.estimated ? '（推定）' : ''), inline: true });
@@ -1140,6 +1144,7 @@ function buildJanInfoFields(jan, makerInfo = null) {
       fields.push({ name: '元の価格', value: '約' + decoded.basePrice.toLocaleString('ja-JP') + '円', inline: true });
     }
     if (decoded.discountDate) fields.push({ name: '値引き日', value: decoded.discountDate, inline: true });
+    if (decoded.expiry) fields.push({ name: '消費期限', value: decoded.expiry, inline: true });
   } else if (decoded?.price) {
     fields.push({ name: '埋め込み価格（推定）', value: '約' + decoded.price.toLocaleString('ja-JP') + '円（税抜きか税込かはバーコードからは分かりません）', inline: true });
   }

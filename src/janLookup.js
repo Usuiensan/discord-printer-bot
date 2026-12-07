@@ -46,6 +46,9 @@ return digits + gs1CheckDigit(digits);
 if (digits.length === 19 && isValidJanCheckDigit(digits.slice(0, 13))) {
 return digits + gs1CheckDigit(digits);
 }
+if (digits.length === 25 && isValidJanCheckDigit(digits.slice(0, 13))) {
+return digits + gs1CheckDigit(digits);
+}
 if (digits.length === 23 && !digits.startsWith('92')) {
 const month = Number(digits.slice(0, 2));
 const day = Number(digits.slice(2, 4));
@@ -54,7 +57,7 @@ if (month >= 1 && month <= 12 && day >= 1 && day <= 31 && classifyJanCode(base).
 return digits + gs1CheckDigit(digits.slice(11));
 }
 }
-if (digits.length!== 8 && digits.length!== 12 && digits.length!== 13 && digits.length!== 14 && digits.length!== 18 && digits.length!== 20 && digits.length!== 22 && digits.length!== 24) return null;
+if (digits.length!== 8 && digits.length!== 12 && digits.length!== 13 && digits.length!== 14 && digits.length!== 18 && digits.length!== 20 && digits.length!== 22 && digits.length!== 24 && digits.length!== 26) return null;
 return digits;
 }
 
@@ -225,6 +228,9 @@ return { kind: '18桁コード', detail: '' };
 if ((code.length === 22 || code.length === 24) && code.startsWith('92')) {
 return { kind: '値引きコード（92形式・Code 128）', detail: '区分2（割引）は実物確認済み。区分1・3の解釈は推定です。' };
 }
+if (code.length === 26) {
+return { kind: '見切りコード（26桁・Code 128）', detail: 'GS1データバー報告書のB社形式（インストア13桁＋消費期限月日・時刻＋見切りフラグ＋見切り価格＋C/D）。実物未確認です。' };
+}
 if (code.length === 24) {
 const tail = classifyJanCode(code.slice(11));
 if (tail.kind.includes('インストア')) return { kind: '値引きコード（24桁）', detail: 'イオン北海道の値引きラベルで、値引き日（4桁）・値引き処理種別コード（7桁）・元のインストアコード13桁を組み合わせた形式です。' };
@@ -283,6 +289,7 @@ export function parseJanCode(text) {
 const jan = normalizeJanInput(text);
 if (!jan) return null;
 if ((jan.length === 22 || jan.length === 24) && jan.startsWith('92')) return { jan, checkDigitOk: isValidGs1CheckDigit(jan) && isValidJanCheckDigit(jan.slice(-14, -1)) };
+if (jan.length === 26) return { jan, checkDigitOk: isValidGs1CheckDigit(jan) && isValidJanCheckDigit(jan.slice(0, 13)) };
 if (jan.length === 24) return { jan, checkDigitOk: isValidJanCheckDigit(jan.slice(11)) };
 if (jan.length === 20 || jan.length === 18) return { jan, checkDigitOk: isValidJanCheckDigit(jan.slice(0, 13)) };
 return { jan, checkDigitOk: isValidJanCheckDigit(jan)};
@@ -339,8 +346,25 @@ const code = String(jan ?? '');
 // A failed check digit means some digit is wrong, so any embedded
 // price read from the digits would be a guess presented as fact.
 const isGs1Discount = (code.length === 22 || code.length === 24) && code.startsWith('92');
-const checkTarget = isGs1Discount ? code.slice(-14, -1) : code.length === 20 ? code.slice(0, 13) : code.length === 24 ? code.slice(11) : code;
-if ((code.length === 12 || code.length === 13 || code.length === 20 || code.length === 22 || code.length === 24) && !isValidJanCheckDigit(checkTarget)) return null;
+const checkTarget = isGs1Discount ? code.slice(-14, -1) : code.length === 20 || code.length === 26 ? code.slice(0, 13) : code.length === 24 ? code.slice(11) : code;
+if ((code.length === 12 || code.length === 13 || code.length === 20 || code.length === 22 || code.length === 24 || code.length === 26) && !isValidJanCheckDigit(checkTarget)) return null;
+if (code.length === 26) {
+// GS1 DataBar report, company B fresh-food Code 128: in-store 13 +
+// expiry month 2 + day 2 + expiry hour 2 + markdown flag 2 +
+// markdown price 4 + modulus-10 check digit. No real sample yet.
+const baseJan = code.slice(0, 13);
+const basePrice = classifyJanCode(baseJan).kind.includes('インストア') ? Number(baseJan.slice(8, 12)) || null : null;
+return {
+isDiscountLabel: true,
+discountKind: '見切り',
+estimated: true,
+baseJan,
+basePrice,
+finalPrice: Number(code.slice(21, 25)) || null,
+expiry: code.slice(13, 15) + '/' + code.slice(15, 17) + ' ' + code.slice(17, 19) + '時',
+markdownFlag: code.slice(19, 21)
+};
+}
 if (isGs1Discount) {
 // 92-form discount label (plain Code 128, no FNC1/AI): 92 + kind (1=値引 yen off, 2=割引 percent
 // off, 3=価格変更 new price) + price check digit + value (4 or 6
@@ -2038,7 +2062,7 @@ if (cache) cache[jan] = pmdaResult;
 return pmdaResult;
 }
 }
-if (jan.length === 20 || jan.length === 22 || jan.length === 24 || (jan.length === 13 && jan.startsWith('192')) || classifyJanCode(jan).kind.includes('インストア')) return null;
+if (jan.length === 20 || jan.length === 22 || jan.length === 24 || jan.length === 26 || (jan.length === 13 && jan.startsWith('192')) || classifyJanCode(jan).kind.includes('インストア')) return null;
 
 let retailTransientError = false;
 const isIsbn = jan.length === 13 && (jan.startsWith('978') || jan.startsWith('979'));
