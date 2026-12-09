@@ -3,7 +3,7 @@ import iconv from 'iconv-lite';
 import sharp from 'sharp';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { EscPosBuilder, normalizePrinterTextDetailed } from './escpos.js';
+import { EscPosBuilder, isEquivalentPrinterReplacement, normalizePrinterTextDetailed } from './escpos.js';
 import { appendReceiptLine, compileDiscordReceiptLines, extractReceiptLineMessage, renderReceiptLinePreview, renderReceiptLinePreviewPng } from './receiptLineContent.js';
 import { appendSymbolItems, extractSymbolMessageCommands, formatSymbolPreviewLines, SYMBOL_MARKER_RE, SYMBOL_MARKERS_RE } from './symbolContent.js';
 import { renderVerticallyCenteredRaster } from './rasterText.js';
@@ -182,6 +182,7 @@ export async function buildPrintJob(message, config, options = {}) {
     imageState,
     textPrintImages,
     receiptLineBlocks: blocks,
+    receiptLineConfig: config,
     receiptLineOptions,
     preview: options.preview,
     symbolCommands: symbolExtraction.commands
@@ -966,7 +967,7 @@ async function printTextBlock(printer, text, warnings, options = {}) {
           printer.align('left');
           for (const row of renderReceiptLinePreview(receiptDocument, options.config)) printer.line(row.text);
         } else {
-          await appendReceiptLine(printer, receiptDocument, options.config, warnings, options.receiptLineOptions);
+          await appendReceiptLine(printer, receiptDocument, options.receiptLineConfig ?? options.config, warnings, options.receiptLineOptions);
         }
       });
       continue;
@@ -2263,13 +2264,6 @@ function recordUnsupportedChars(text, warnings) {
       console.warn(`${message} count=${item.count}`);
     }
   }
-}
-
-function isEquivalentPrinterReplacement(replacement) {
-  // ESC R 8 selects the Japanese international character set, where byte 0x5C
-  // is printed as a yen sign. Encoding U+00A5 as the CP932 backslash byte is
-  // therefore lossless on the target TM-T70II and does not require raster text.
-  return replacement.from === '\u00A5' && replacement.to === '\\';
 }
 
 function formatReplacementWarning(from, to) {

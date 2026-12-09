@@ -2,7 +2,7 @@ import receiptline from 'receiptline';
 import sharp from 'sharp';
 import { existsSync } from 'node:fs';
 import { renderVerticallyCenteredRaster } from './rasterText.js';
-import { normalizePrinterTextDetailed } from './escpos.js';
+import { isEquivalentPrinterReplacement, normalizePrinterTextDetailed } from './escpos.js';
 import { findMalformedRawEscposPatterns } from './rawEscpos.js';
 
 const { commands } = receiptline;
@@ -214,61 +214,196 @@ export async function renderReceiptLinePreviewPng(document, config = {}) {
   return svgPng(backend, config);
 }
 
+const ROW_TERMINATORS = new Set(['lf', 'vrlf', 'cut', 'command', 'image', 'qrcode', 'barcode']);
+const BLOCK_TERMINATORS = new Set(['cut', 'command', 'image', 'qrcode', 'barcode']);
+
+function splitOperationRows(operations) {
+  const rows = [];
+  let current = [];
+  for (const op of operations) {
+    current.push(op);
+    if (ROW_TERMINATORS.has(op[0])) {
+      rows.push(current);
+      current = [];
+    }
+  }
+  if (current.length > 0) rows.push(current);
+  return rows;
+}
+
+function hasUnsupportedPrinterChars(text) {
+  return normalizePrinterTextDetailed(text).replacements
+    .some(item => !isEquivalentPrinterReplacement(item));
+}
+
 export async function appendReceiptLine(printer, document, config = {}, warnings = [], options = {}) {
   const { operations, settings } = await prepareLayout(document, config, warnings);
-  const text = operations.filter(([name]) => name === 'text').map(([, value]) => value).join('');
-  const unsupported = normalizePrinterTextDetailed(text).replacements;
-  const raster = printer.rotate180 || config.textRenderMode === 'image' || unsupported.length > 0;
-  if (unsupported.length && config.textRenderMode !== 'image' && raster) warnings.push('プリンタ文字コード外の文字を画像として印刷しました');
-  const backend = raster ? await openSvg(settings, config) : { ...commands.epson };
-  if (!raster) printer.raw(Buffer.from(backend.open(settings), 'latin1'));
+  const mode = config.textRenderMode || 'auto';
+  const epsonBackend = { ...commands.epson };
+  let nativeOpened = false;
+  let svgBackend = null;
+  let warnedRaster = false;
+  const currentArea = { left: 0, width: settings.cpl, right: 0 };
+  let currentAlign = 0;
+
+  function ensureNativeOpen() {
+    if (nativeOpened) return;
+    nativeOpened = true;
+    const openBytes = epsonBackend.open(settings);
+    if (printer.rotate180) {
+      printer.font('a').charSpacing(0).lineSpacing(settings.spacing ? 'default' : 0);
+    } else if (openBytes) {
+      printer.raw(Buffer.from(openBytes, 'latin1'));
+    }
+  }
+
+  async function ensureSvg() {
+    if (!svgBackend) svgBackend = await openSvg(settings, config);
+    return svgBackend;
+  }
 
   async function flushRaster() {
-    if (!raster || !backend.svgHeight) return;
-    const png = await svgPng(backend, config);
-    await printer.image(png, { dither: 'threshold', threshold: config.textImageThreshold ?? 170 });
+    if (!svgBackend || !svgBackend.svgHeight) return;
+    const png = await svgPng(svgBackend, config);
+    printer.leftMargin(0).printAreaWidth(printer.widthDots);
+    await printer.image(png, { dither: 'threshold', threshold: config.textImageThreshold ?? 170, align: 'left' });
     options.textPrintImages?.push(png);
-    backend.svgContent = '';
-    backend.svgHeight = 0;
+    svgBackend.svgContent = '';
+    svgBackend.svgHeight = 0;
   }
 
   const commandBudget = options.commandBudget ?? { used: 0 };
-  for (const [name, ...args] of operations) {
-    if (name === 'cut') {
-      await flushRaster();
-      printer.cutWithFeed(config.cutMode ?? 'partial', config.cutFeedLines ?? 3);
-    } else if (name === 'command') {
-      if (!options.allowCommand) continue;
-      const bytes = Buffer.from(args[0], 'latin1');
-      commandBudget.used += bytes.length;
-      if (commandBudget.used > (config.rawEscposMaxBytes ?? 4096)) throw new Error('ReceiptLine command の上限は ' + (config.rawEscposMaxBytes ?? 4096) + ' bytes です');
-      const malformed = findMalformedRawEscposPatterns(bytes);
-      if (malformed.length > 0) throw new Error(`不正なReceiptLine commandを拒否しました: ${malformed.join(', ')}`);
-      await flushRaster();
-      if (raster) {
-        printer.leftMargin(backend.lineMargin * 12).printAreaWidth(backend.lineWidth * 12);
-        printer.align(['left', 'center', 'right'][backend.lineAlign]);
+  for (const row of splitOperationRows(operations)) {
+    const terminator = row.at(-1)?.[0];
+
+    if (BLOCK_TERMINATORS.has(terminator)) {
+      for (const [name, ...args] of row) {
+        if (name === 'area') {
+          currentArea.left = args[0];
+          currentArea.width = args[1];
+          currentArea.right = args[2];
+          epsonBackend.area(...args);
+        } else if (name === 'align') {
+          currentAlign = args[0];
+          epsonBackend.align(...args);
+        } else if (name === 'cut') {
+          await flushRaster();
+          printer.cutWithFeed(config.cutMode ?? 'partial', config.cutFeedLines ?? 3);
+        } else if (name === 'command') {
+          if (!options.allowCommand) continue;
+          const bytes = Buffer.from(args[0], 'latin1');
+          commandBudget.used += bytes.length;
+          if (commandBudget.used > (config.rawEscposMaxBytes ?? 4096)) {
+            throw new Error('ReceiptLine command の上限は ' + (config.rawEscposMaxBytes ?? 4096) + ' bytes です');
+          }
+          const malformed = findMalformedRawEscposPatterns(bytes);
+          if (malformed.length > 0) throw new Error(`不正なReceiptLine commandを拒否しました: ${malformed.join(', ')}`);
+          await flushRaster();
+          printer.leftMargin(currentArea.left * 12).printAreaWidth(currentArea.width * 12);
+          printer.align(['left', 'center', 'right'][currentAlign]);
+          printer.raw(bytes);
+          printer.leftMargin(0).printAreaWidth(printer.widthDots).align('left');
+        } else if (name === 'qrcode') {
+          await flushRaster();
+          const symbol = args[0];
+          const marginCols = printer.rotate180 ? currentArea.right : currentArea.left;
+          const alignIndex = printer.rotate180 ? 2 - currentAlign : currentAlign;
+          printer.leftMargin(marginCols * 12).printAreaWidth(currentArea.width * 12);
+          printer.qrCode(symbol.data, {
+            moduleSize: symbol.cell,
+            errorCorrection: symbol.level,
+            align: ['left', 'center', 'right'][alignIndex]
+          });
+          printer.leftMargin(0).printAreaWidth(printer.widthDots);
+        } else if (name === 'image') {
+          await flushRaster();
+          const marginCols = printer.rotate180 ? currentArea.right : currentArea.left;
+          const alignIndex = printer.rotate180 ? 2 - currentAlign : currentAlign;
+          printer.leftMargin(marginCols * 12).printAreaWidth(currentArea.width * 12);
+          await printer.image(args[0], {
+            maxWidth: Math.max(1, currentArea.width * 12),
+            dither: config.imageDitherMode,
+            align: ['left', 'center', 'right'][alignIndex]
+          });
+          printer.leftMargin(0).printAreaWidth(printer.widthDots);
+        } else if (name === 'barcode') {
+          await flushRaster();
+          ensureNativeOpen();
+          printer.leftMargin(currentArea.left * 12).printAreaWidth(currentArea.width * 12);
+          printer.align(['left', 'center', 'right'][currentAlign]);
+          const bytes = epsonBackend.barcode(...args);
+          if (bytes) printer.raw(Buffer.from(bytes, 'latin1'));
+          if (printer.rotate180) printer.feed(1);
+          printer.leftMargin(0).printAreaWidth(printer.widthDots);
+        }
       }
-      printer.raw(bytes);
-      if (raster) printer.leftMargin(0).printAreaWidth(printer.widthDots).align('left');
-    } else if (name === 'qrcode' && !printer.rotate180) {
-      await flushRaster();
-      const symbol = args[0];
-      const alignment = ['left', 'center', 'right'][raster ? backend.lineAlign : backend.alignment];
-      if (raster) printer.leftMargin(backend.lineMargin * 12).printAreaWidth(backend.lineWidth * 12);
-      printer.qrCode(symbol.data, { moduleSize: symbol.cell, errorCorrection: symbol.level, align: alignment });
-      if (raster) printer.leftMargin(0).printAreaWidth(printer.widthDots);
-    } else if (raster) {
-      await drawSvg(backend, name, args, config);
-    } else if (name === 'image') {
-      await printer.image(args[0], {
-        maxWidth: Math.max(1, backend.width * 12),
-        dither: config.imageDitherMode,
-        align: ['left', 'center', 'right'][backend.alignment]
-      });
-    } else {
-      const bytes = backend[name](...args);
-      if (bytes) printer.raw(Buffer.from(bytes, 'latin1'));
+      continue;
+    }
+
+    const rowText = row.filter(([name]) => name === 'text').map(([, value]) => value).join('');
+    const rowRaster = mode === 'image' || (mode !== 'text' && hasUnsupportedPrinterChars(rowText));
+
+    if (rowRaster) {
+      if (mode !== 'image' && !warnedRaster) {
+        warnings.push('プリンタ文字コード外の文字を画像として印刷しました');
+        warnedRaster = true;
+      }
+      const svg = await ensureSvg();
+      for (const [name, ...args] of row) {
+        if (name === 'area') {
+          currentArea.left = args[0];
+          currentArea.width = args[1];
+          currentArea.right = args[2];
+        } else if (name === 'align') {
+          currentAlign = args[0];
+        }
+        await drawSvg(svg, name, args, config);
+      }
+      continue;
+    }
+
+    await flushRaster();
+    ensureNativeOpen();
+    for (const [name, ...args] of row) {
+      if (name === 'area') {
+        currentArea.left = args[0];
+        currentArea.width = args[1];
+        currentArea.right = args[2];
+        const bytes = epsonBackend.area(...args);
+        if (printer.rotate180) {
+          printer.leftMargin((settings.margin + args[0]) * 12).printAreaWidth(args[1] * 12);
+        } else if (bytes) {
+          printer.raw(Buffer.from(bytes, 'latin1'));
+        }
+      } else if (name === 'align') {
+        currentAlign = args[0];
+        const bytes = epsonBackend.align(...args);
+        if (printer.rotate180) {
+          printer.align(['left', 'center', 'right'][args[0]]);
+        } else if (bytes) {
+          printer.raw(Buffer.from(bytes, 'latin1'));
+        }
+      } else if (name === 'text') {
+        const value = mode === 'text' ? normalizePrinterTextDetailed(args[0]).text : args[0];
+        const bytes = epsonBackend.text(value, args[1]);
+        if (bytes) printer.raw(Buffer.from(bytes, 'latin1'));
+      } else if (name === 'lf') {
+        if (printer.rotate180) {
+          printer.feed(1);
+        } else {
+          printer.raw(Buffer.from(epsonBackend.lf(), 'latin1'));
+        }
+      } else if (name === 'vrlf') {
+        if (printer.rotate180) {
+          printer.lineSpacing(args[0] === false && settings.spacing ? 'default' : 0);
+          printer.feed(1);
+        } else {
+          printer.raw(Buffer.from(epsonBackend.vrlf(...args), 'latin1'));
+        }
+      } else {
+        const bytes = epsonBackend[name](...args);
+        if (bytes) printer.raw(Buffer.from(bytes, 'latin1'));
+      }
     }
   }
   await flushRaster();

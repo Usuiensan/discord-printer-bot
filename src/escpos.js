@@ -774,6 +774,13 @@ export function normalizePrinterText(value) {
   return normalizePrinterTextDetailed(value).text;
 }
 
+export function isEquivalentPrinterReplacement(replacement) {
+  // ESC R 8 selects the Japanese international character set, where byte 0x5C
+  // is printed as a yen sign. Encoding U+00A5 as the CP932 backslash byte is
+  // therefore lossless on the target TM-T70II and does not require raster text.
+  return replacement.from === '\u00A5' && replacement.to === '\\';
+}
+
 export function findUnsupportedPrinterChars(value) {
   return normalizePrinterTextDetailed(value).replacements.map((item) => ({
     char: item.from,

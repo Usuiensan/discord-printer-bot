@@ -106,3 +106,67 @@ test('underlined text changes the PNG and a partial character cell retains the c
   assert.equal((await sharp(underlined).metadata()).width, 416);
   assert.notDeepEqual(await sharp(plain).raw().toBuffer(), await sharp(underlined).raw().toBuffer());
 });
+
+const RASTER_HEADER = Buffer.from([0x1d, 0x76, 0x30, 0x00]);
+
+test('auto mode keeps yen sign, Japanese text and rules on native built-in fonts without rasterizing', async () => {
+  const doc = '{border:line; width:* 3 8}\n|品名|個数|金額|\n-\nビール | 2| ¥1,300\n{border:space; width:* 10}\n^合計 | ^¥1,300';
+  const { bytes, warnings, printImages } = await job(doc, { textRenderMode: 'auto' });
+  assert.equal(bytes.includes(RASTER_HEADER), false);
+  assert.equal(printImages.length, 0);
+  assert.equal(warnings.length, 0);
+  assert.ok(bytes.includes(Buffer.from('\\1,300', 'ascii')));
+});
+
+test('auto mode rasterizes only the unsupported row and keeps other rows, barcode and QR native', async () => {
+  const doc = [
+    '|日本語テスト | ¥1,300',
+    '|简体中文：这个 yǒu',
+    '{option:code128 2 48 nohri}\n{code:ABC123}',
+    '{option:qrcode 4 m}\n{code:https://example.com}',
+    '|末尾の行'
+  ].join('\n');
+  const { bytes, warnings, printImages } = await job(doc, { textRenderMode: 'auto' });
+  assert.equal(bytes.includes(RASTER_HEADER), true);
+  assert.equal(printImages.length, 1);
+  assert.ok(warnings.some(w => w.includes('画像として印刷しました')));
+  assert.ok(bytes.includes(Buffer.from('\\1,300', 'ascii')));
+  assert.ok(bytes.includes(Buffer.from([0x1d, 0x6b, 73])));
+  assert.ok(bytes.includes(Buffer.from([0x1d, 0x28, 0x6b, 3, 0, 49, 67, 4])));
+});
+
+test('text mode never rasterizes ReceiptLine even when unsupported characters are present', async () => {
+  const { bytes, printImages } = await job('|简体中文：yǒu\n|¥500', { textRenderMode: 'text' });
+  assert.equal(bytes.includes(RASTER_HEADER), false);
+  assert.equal(printImages.length, 0);
+  assert.ok(bytes.includes(Buffer.from('\\500', 'ascii')));
+});
+
+test('rotate180 prints ReceiptLine with native fonts, rules, barcode and QR without rasterizing', async () => {
+  const doc = [
+    '|FIRST ¥100',
+    '-',
+    '{option:code128 2 48 nohri}\n{code:ABC}',
+    '{option:qrcode 4 m}\n{code:https://example.com}',
+    '|LAST ¥200'
+  ].join('\n');
+  const { bytes, printImages } = await job(doc, { textRenderMode: 'auto', printRotate180: true });
+  assert.equal(bytes.includes(RASTER_HEADER), false);
+  assert.equal(printImages.length, 0);
+  assert.ok(bytes.includes(Buffer.from([0x1b, 0x7b, 1])));
+  assert.equal(bytes.includes(Buffer.from([0x1b, 0x7b, 0])), false);
+  assert.ok(bytes.includes(Buffer.from([0x1d, 0x6b, 73])));
+  assert.ok(bytes.includes(Buffer.from([0x1d, 0x28, 0x6b, 3, 0, 49, 67, 4])));
+  assert.ok(bytes.indexOf('LAST') < bytes.indexOf('FIRST'));
+});
+
+test('embedded !begin-rl block stays on native fonts even when surrounding Discord text triggers image mode', async () => {
+  const content = '简体中文\n!begin-rl\n|品名|¥1,000\n!end-rl';
+  const { bytes } = await buildPrintJob(
+    { content, author: { id: '1' } },
+    { ...config, textRenderMode: 'auto' },
+    { omitCut: true, printHeader: false }
+  );
+  assert.ok(bytes.includes(RASTER_HEADER));
+  assert.ok(bytes.includes(Buffer.from('\\1,000', 'ascii')));
+});
