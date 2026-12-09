@@ -124,3 +124,55 @@ test('rejects pL/pH mismatch, oversized payload, and truncated commands to preve
     /データ長不足/
   );
 });
+
+test('hybrid guard blocks DLE DC4, macro, test print, NV/ASB/maintenance, and unknown extended commands', () => {
+  const blockedSamples = [
+    ['DLE DC4 power-off', '1014020108'],
+    ['GS : macro define', '1D3A'],
+    ['GS ^ macro execute', '1D5E010001'],
+    ['GS ( A test print', '1D284102000102'],
+    ['GS ( C user NV', '1D284302003000'],
+    ['GS ( M customize', '1D284D02003001'],
+    ['GS a ASB', '1D61FF'],
+    ['GS r status', '1D7201'],
+    ['GS g maintenance', '1D6730001400'],
+    ['FS g NV memory', '1C67310000000000010000'],
+    ['FS q NV bit image', '1C710101000100FF'],
+    ['GS 8 L large graphics', '1D384C020000003000'],
+    ['unknown GS ( F', '1D284602003000'],
+    ['ESC u status', '1B7500'],
+    ['ESC v status', '1B76'],
+    ['ESC & user char', '1B2603202000']
+  ];
+
+  for (const [label, hex] of blockedSamples) {
+    assert.throws(
+      () => parseRawEscposMessageCommand({ author: { id: 'u1' }, content: `!raw-escpos ${hex}` }, baseConfig),
+      /制限付きコマンド/,
+      `${label} must be blocked for non-admin`
+    );
+  }
+});
+
+test('hybrid guard allows safe extended commands (FS ( A, GS ( k, ESC ( A) and ignores payload bytes inside images', () => {
+  // GS ( k QR model select (valid 4-byte payload)
+  const qr = parseRawEscposMessageCommand(
+    { author: { id: 'u1' }, content: '!raw-escpos 1D286B040031413200' },
+    baseConfig
+  );
+  assert.equal(qr.bytes.length, 9);
+
+  // ESC ( A buzzer (valid 3-byte payload)
+  const buzzer = parseRawEscposMessageCommand(
+    { author: { id: 'u1' }, content: '!raw-escpos 1B28410300010103' },
+    baseConfig
+  );
+  assert.equal(buzzer.bytes.length, 8);
+
+  // GS v 0 raster image whose pixel bytes happen to contain 10 14 (DLE DC4)
+  const rasterWith1014 = parseRawEscposMessageCommand(
+    { author: { id: 'u1' }, content: '!raw-escpos 1D763000010002001014' },
+    baseConfig
+  );
+  assert.equal(rasterWith1014.bytes.length, 10);
+});
