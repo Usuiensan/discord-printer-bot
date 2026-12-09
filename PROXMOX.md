@@ -57,7 +57,7 @@ ls -l /dev/usb/lp0
 
 ```bash
 sudo apt update
-sudo apt install -y ca-certificates curl git fonts-vlgothic fonts-noto-cjk
+sudo apt install -y ca-certificates curl git fonts-vlgothic fonts-morisawa-bizud-gothic fonts-noto-cjk
 curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
 sudo apt install -y nodejs
 git clone <このリポジトリのURL> /opt/discord-printer-bot

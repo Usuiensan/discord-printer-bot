@@ -135,9 +135,16 @@ async function prepareLayout(document, config, warnings = []) {
   return { ...result, operations };
 }
 
+const RECEIPTLINE_FONT_CANDIDATES = [
+  '/usr/share/fonts/truetype/morisawa-bizud-gothic/BIZUDGothic-Regular.ttf',
+  '/usr/share/fonts/opentype/morisawa-bizud-gothic/BIZUDGothic-Regular.ttf',
+  'C:/Windows/Fonts/BIZ-UDGothicR.ttc'
+];
+
 async function openSvg(settings, config) {
-  const fontfile = config.textImageFontPath;
-  if (fontfile && existsSync(fontfile)) {
+  const fontfile = [config.textImageFontPath, ...RECEIPTLINE_FONT_CANDIDATES]
+    .find(candidate => candidate && existsSync(candidate));
+  if (fontfile) {
     // Register the custom face with the font map used by sharp/librsvg.
     await sharp({ text: { text: 'A', fontfile } }).png().toBuffer();
   }
@@ -147,9 +154,12 @@ async function openSvg(settings, config) {
 }
 
 function svgBuffer(backend, config) {
-  const family = String(config.textImageFontFamily || 'monospace').replace(/[&"<>'\\]/g, '');
+  const family = String(config.textImageFontFamily || 'BIZ UDGothic').replace(/[&"<>'\\]/g, '');
+  const fallback = [family, 'BIZ UDGothic', 'Noto Sans Mono CJK JP', 'Noto Sans CJK JP', 'Microsoft YaHei', 'monospace']
+    .filter((name, index, list) => name && list.indexOf(name) === index)
+    .join(', ');
   const svg = backend.close().replace(/<style[^>]*>[\s\S]*?<\/style>/, '')
-    .replace(/font-family="[^"]*"/, () => 'font-family="' + family + ', monospace"')
+    .replace(/font-family="[^"]*"/, () => 'font-family="' + fallback + '"')
     .replace('xmlns="', 'xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="')
     .replaceAll('<image href=', '<image xlink:href=');
   return Buffer.from(svg);

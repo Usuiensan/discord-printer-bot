@@ -293,7 +293,7 @@ export async function buildNoteRasterImages(noteCommand, config) {
   const contentWidth = noteCommand.rotate90
     ? noteCommand.widthDots
     : Math.min(noteCommand.widthDots, printWidth);
-  const baseLineHeight = (config.textImageLineHeightDots ?? 30) + (config.textImageLineGapDots ?? 6);
+  const baseLineHeight = (config.textImageLineHeightDots ?? 24) + (config.textImageLineGapDots ?? 0);
   const printableText = notePrintableText(noteCommand.text, {
     preserveStyles: true,
     headingRuleColumns: Math.floor(printWidth / 12)
@@ -331,10 +331,12 @@ export async function buildNoteRasterImages(noteCommand, config) {
     const line = {
       ...previewLine(item.text, layoutState, item),
       raster: true,
-      rasterFontSize: config.textImageFontSizeDots ?? 28,
+      rasterFontSize: config.textImageFontSizeDots ?? 24,
       printWidthDots: contentWidth
     };
-    lineImages.push(await renderRasterTextLineImage(line, config, contentWidth, baseLineHeight * Math.max(1, item.sizeY ?? 1)));
+    lineImages.push(await renderRasterTextLineImage(line, config, contentWidth, baseLineHeight * Math.max(1, item.sizeY ?? 1), {
+      verticalSafetyPadding: 2
+    }));
   }
 
   if (!noteCommand.rotate90) {
@@ -1408,7 +1410,7 @@ function previewLine(text, layoutState = createLayoutState(), overrides = {}) {
 function previewFontSize(line) {
   // Native TM-T70II Font A is 24 dots high. Raster fallback must use the
   // same physical size as native Japanese text, not the smaller preview font.
-  const baseFontSize = line.raster ? (line.rasterFontSize ?? 28) : (line.small ? 14 : 18);
+  const baseFontSize = line.raster ? (line.rasterFontSize ?? 24) : (line.small ? 14 : 18);
   return Math.max(8, Math.round(baseFontSize * Math.max(1, line.sizeY ?? 1)));
 }
 
@@ -2032,15 +2034,16 @@ export function shouldRenderTextAsImage(text, config = {}) {
 async function printRasterTextLine(printer, line, warnings, config = {}, sourceText = line.text, rasterBatch = null) {
   const width = config.printWidthDots ?? printer.widthDots ?? 384;
   const lineHeight = Math.ceil(
-    ((config.textImageLineHeightDots ?? 30) + (config.textImageLineGapDots ?? 6))
+    ((config.textImageLineHeightDots ?? 24) + (config.textImageLineGapDots ?? 0))
     * Math.max(1, line.sizeY ?? 1)
   );
+  const baseFontSize = config.textImageFontSizeDots ?? 24;
   const rasterLine = {
     ...line,
     raster: true,
     rasterFontSize: line.small
-      ? Math.round((config.textImageFontSizeDots ?? 28) * 17 / 24)
-      : (config.textImageFontSizeDots ?? 28)
+      ? Math.round(baseFontSize * 16 / 24)
+      : baseFontSize
   };
   const png = await renderRasterTextLineImage(rasterLine, config, width, lineHeight);
   if (rasterBatch) {
@@ -2057,7 +2060,7 @@ async function printRasterTextLine(printer, line, warnings, config = {}, sourceT
   recordImageRenderedChars(sourceText, warnings);
 }
 
-async function renderRasterTextLineImage(rasterLine, config, width, lineHeight) {
+async function renderRasterTextLineImage(rasterLine, config, width, lineHeight, options = {}) {
   const font = resolveTextImageFont(config);
   const threshold = config.textImageThreshold ?? 170;
   const fontSize = previewFontSize(rasterLine);
@@ -2066,6 +2069,7 @@ async function renderRasterTextLineImage(rasterLine, config, width, lineHeight) 
     lineHeight,
     fontSize,
     threshold,
+    verticalSafetyPadding: options.verticalSafetyPadding ?? 0,
     buildSvg: (sourceHeight, baselineY) => {
       const elements = layoutPreviewTextElements(rasterLine, {
         width,
@@ -2456,6 +2460,9 @@ function resolveSvgFont(config = {}) {
   const requestedPath = config.printFontPath || process.env.PRINT_FONT_PATH || '';
   const candidates = [
     { path: requestedPath, family: configuredFamily },
+    { path: '/usr/share/fonts/truetype/morisawa-bizud-gothic/BIZUDGothic-Regular.ttf', family: 'BIZ UDGothic' },
+    { path: '/usr/share/fonts/opentype/morisawa-bizud-gothic/BIZUDGothic-Regular.ttf', family: 'BIZ UDGothic' },
+    { path: 'C:/Windows/Fonts/BIZ-UDGothicR.ttc', family: 'BIZ UDGothic' },
     { path: '/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf', family: 'IPA Gothic' },
     { path: '/usr/share/fonts/truetype/fonts-japanese-gothic.ttf', family: 'IPA Gothic' },
     { path: '/usr/share/fonts/truetype/unifont/unifont.ttf', family: 'Unifont' },
@@ -2465,8 +2472,8 @@ function resolveSvgFont(config = {}) {
   const selected = candidates.find((candidate) => existsSync(candidate.path));
   const family = selected?.family || configuredFamily || 'HeaderFont';
   const fallbackFamily = selected
-    ? `${quoteCssFontFamily(family)}, "IPA Gothic", "Unifont", sans-serif`
-    : `"IPA Gothic", "Unifont", sans-serif`;
+    ? `${quoteCssFontFamily(family)}, "BIZ UDGothic", "IPA Gothic", "Unifont", sans-serif`
+    : `"BIZ UDGothic", "IPA Gothic", "Unifont", sans-serif`;
 
   if (!selected) {
     return { css: '', family, cssFamily: fallbackFamily };
@@ -2891,15 +2898,18 @@ export function displayColumns(text) {
 }
 
 function resolveTextImageFont(config = {}) {
-  const configuredFamily = config.textImageFontFamily || process.env.TEXT_IMAGE_FONT_FAMILY || 'Noto Sans Mono CJK JP';
+  const configuredFamily = config.textImageFontFamily || process.env.TEXT_IMAGE_FONT_FAMILY || 'BIZ UDGothic';
   const requestedPath = config.textImageFontPath || process.env.TEXT_IMAGE_FONT_PATH || '';
   return resolveEmbeddedFont([
     { path: requestedPath, family: configuredFamily },
+    { path: '/usr/share/fonts/truetype/morisawa-bizud-gothic/BIZUDGothic-Regular.ttf', family: 'BIZ UDGothic' },
+    { path: '/usr/share/fonts/opentype/morisawa-bizud-gothic/BIZUDGothic-Regular.ttf', family: 'BIZ UDGothic' },
+    { path: 'C:/Windows/Fonts/BIZ-UDGothicR.ttc', family: 'BIZ UDGothic' },
     { path: '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc', family: 'Noto Sans Mono CJK JP' },
     { path: '/usr/share/fonts/opentype/noto/NotoSansCJKjp-Regular.otf', family: 'Noto Sans CJK JP' },
     { path: 'C:/Windows/Fonts/msyh.ttc', family: 'Microsoft YaHei' },
     { path: 'C:/Windows/Fonts/YuGothR.ttc', family: 'Yu Gothic' }
-  ], configuredFamily, '"Noto Sans Mono CJK JP", "Noto Sans CJK JP", "Microsoft YaHei", "Yu Gothic", "IPA Gothic", "Unifont", monospace');
+  ], configuredFamily, '"BIZ UDGothic", "Noto Sans Mono CJK JP", "Noto Sans CJK JP", "Microsoft YaHei", "Yu Gothic", "IPA Gothic", "Unifont", monospace');
 }
 
 function resolveEmbeddedFont(candidates, configuredFamily, fallbackCssFamily) {

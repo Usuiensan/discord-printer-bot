@@ -170,3 +170,21 @@ test('embedded !begin-rl block stays on native fonts even when surrounding Disco
   assert.ok(bytes.includes(RASTER_HEADER));
   assert.ok(bytes.includes(Buffer.from('\\1,000', 'ascii')));
 });
+
+test('raster text rows match built-in Font A height and line spacing (24 dots, 48 dots for 2x)', async () => {
+  const single = await job('|日本語テスト', { textRenderMode: 'image' });
+  assert.equal(single.printImages.length, 1);
+  assert.equal((await sharp(single.printImages[0]).metadata()).height, 24);
+
+  const doubleHeight = await job('|^^日本語テスト', { textRenderMode: 'image' });
+  assert.equal(doubleHeight.printImages.length, 1);
+  assert.equal((await sharp(doubleHeight.printImages[0]).metadata()).height, 48);
+
+  const discordTwoLines = await buildPrintJob(
+    { content: '1行目\n2行目', author: { id: '1' } },
+    { ...config, textRenderMode: 'image' },
+    { omitCut: true, printHeader: false }
+  );
+  assert.equal(discordTwoLines.printImages.length, 1);
+  assert.equal((await sharp(discordTwoLines.printImages[0]).metadata()).height, 48);
+});
