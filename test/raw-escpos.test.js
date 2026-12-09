@@ -48,7 +48,8 @@ test('accepts whole message wrapped in a code block', () => {
   assert.deepEqual(fenced.bytes, Buffer.from([0x1b, 0x40, 0x0a]));
 });
 
-test('still blocks dangerous device-setting commands for non-admin users', () => {
+test('dangerous commands require admin AND explicit !sudo prefix', () => {
+  // Non-admin without !sudo -> rejected
   assert.throws(
     () => parseRawEscposMessageCommand(
       { author: { id: 'u1' }, content: '!raw-escpos 1D2845030001494E' },
@@ -56,11 +57,41 @@ test('still blocks dangerous device-setting commands for non-admin users', () =>
     ),
     /制限付きコマンド/
   );
-  const adminOk = parseRawEscposMessageCommand(
-    { author: { id: 'admin-1' }, content: '!raw-escpos 1D2845030001494E' },
+  // Non-admin with !sudo -> rejected
+  assert.throws(
+    () => parseRawEscposMessageCommand(
+      { author: { id: 'u1' }, content: '!sudo !raw-escpos 1D2845030001494E' },
+      baseConfig
+    ),
+    /管理者のみ/
+  );
+  // Admin without !sudo -> rejected
+  assert.throws(
+    () => parseRawEscposMessageCommand(
+      { author: { id: 'admin-1' }, content: '!raw-escpos 1D2845030001494E' },
+      baseConfig
+    ),
+    /!sudo/
+  );
+  // Admin with !sudo !raw-escpos -> allowed
+  const adminOk1 = parseRawEscposMessageCommand(
+    { author: { id: 'admin-1' }, content: '!sudo !raw-escpos 1D2845030001494E' },
     baseConfig
   );
-  assert.deepEqual(adminOk.bytes, Buffer.from('1D2845030001494E', 'hex'));
+  assert.deepEqual(adminOk1.bytes, Buffer.from('1D2845030001494E', 'hex'));
+
+  // Admin with !sudo\n!raw-escpos (multiline) or !sudo raw-escpos -> allowed
+  const adminOk2 = parseRawEscposMessageCommand(
+    { author: { id: 'admin-1' }, content: '!sudo\n!raw-escpos\n1D2845030001494E' },
+    baseConfig
+  );
+  assert.deepEqual(adminOk2.bytes, Buffer.from('1D2845030001494E', 'hex'));
+
+  const adminOk3 = parseRawEscposMessageCommand(
+    { author: { id: 'admin-1' }, content: '!sudo raw-escpos 1D2845030001494E' },
+    baseConfig
+  );
+  assert.deepEqual(adminOk3.bytes, Buffer.from('1D2845030001494E', 'hex'));
 });
 
 test('accepts valid length-prefixed commands like FS ( A and GS v 0', () => {

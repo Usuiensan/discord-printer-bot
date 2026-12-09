@@ -273,8 +273,8 @@ ReceiptLine 形式でレシートを記述できます。`!preview` と組み合
 0A
 ```
 
-### 一般ユーザーでブロックされる危険コマンド（管理者のみ実行可）
-以下が含まれる場合、一般ユーザーからの送信はエラーとなり印刷されません。
+### ブロックされる危険コマンド（管理者かつ `!sudo` 宣言時のみ実行可）
+以下が含まれる場合、通常はエラーとなり印刷されません（管理者が意図的に実行する場合も、誤操作防止のため先頭に `!sudo` を付けて `!sudo !raw-escpos ...` のように指定する必要があります）。
 - `10 xx`（`DLE` 系すべて）— リアルタイム電源 OFF・バッファクリア・ステータス要求（物理電源再投入まで停止や監視競合を起こすため）
 - `1D 3A` / `1D 5E`（`GS :` / `GS ^`）— マクロ定義・実行（ボタン待ち停止や大量ループ印刷を起こすため）
 - `1D 28 41`（`GS ( A`）— ハードウェアテスト印字（紙切れまで止まらないため）
@@ -296,3 +296,4 @@ ReceiptLine 形式でレシートを記述できます。`!preview` と組み合
 - Bot リポジトリ: https://github.com/Usuiensan/discord-printer-bot
 - ESC/POS コマンド一覧: https://download4.epson.biz/sec_pubs/pos/reference_ja/escpos/tmt20iii.html
 - 文字コード表: https://download4.epson.biz/sec_pubs/pos/reference_ja/charcode/index.html
+- ReceiptLine用VScode拡張: https://marketplace.visualstudio.com/items?itemName=receiptline.receipt-markdown

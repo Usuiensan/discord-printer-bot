@@ -409,9 +409,25 @@ export function parseRawEscposMessageCommand(message, config) {
   const prefix = config.messageCommandPrefix ?? '!';
   if (!unwrapped.startsWith(prefix)) return null;
 
-  const body = unwrapped.slice(prefix.length).trim();
+  let body = unwrapped.slice(prefix.length).trim();
+  let hasSudo = false;
+  const sudoMatch = body.match(/^sudo\b\s*([\s\S]*)$/i);
+  if (sudoMatch) {
+    hasSudo = true;
+    body = sudoMatch[1].trimStart();
+    if (body.startsWith(prefix)) {
+      body = body.slice(prefix.length).trimStart();
+    }
+  }
+
   const match = body.match(/^(?:raw-escpos|escpos-raw|raw)\b\s*([\s\S]*)$/i);
   if (!match) return null;
+
+  const userId = message.author?.id;
+  const isAdmin = Array.isArray(config.rawEscposAdminUserIds) && config.rawEscposAdminUserIds.includes(userId);
+  if (hasSudo && !isAdmin) {
+    throw new Error(`${prefix}sudo は管理者のみ実行できます。`);
+  }
 
   const bytes = parseRawEscposHexPayload(match[1]);
   if (bytes.length === 0) {
@@ -427,10 +443,13 @@ export function parseRawEscposMessageCommand(message, config) {
     throw new Error(`フリーズ防止のため不正なraw ESC/POSを拒否しました: ${malformed.join(', ')}`);
   }
 
-  const userId = message.author?.id;
-  const isAdmin = Array.isArray(config.rawEscposAdminUserIds) && config.rawEscposAdminUserIds.includes(userId);
-  if (dangerous.length > 0 && !isAdmin) {
-    throw new Error(`このraw ESC/POSには制限付きコマンドが含まれます: ${dangerous.join(', ')}`);
+  if (dangerous.length > 0) {
+    if (!isAdmin) {
+      throw new Error(`このraw ESC/POSには制限付きコマンドが含まれます: ${dangerous.join(', ')}`);
+    }
+    if (!hasSudo) {
+      throw new Error(`このraw ESC/POSには制限付きコマンドが含まれます: ${dangerous.join(', ')}（管理者が実行する場合は先頭に ${prefix}sudo を付けてください）`);
+    }
   }
 
   return { bytes };
