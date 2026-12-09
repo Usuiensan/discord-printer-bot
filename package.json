@@ -25,6 +25,7 @@
     "emoji-regex": "^10.3.0",
     "iconv-lite": "^0.6.3",
     "linebreak": "^1.1.0",
+    "receiptline": "4.0.4",
     "sharp": "^0.33.4"
   },
   "engines": {

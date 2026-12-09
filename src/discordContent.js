@@ -3,7 +3,7 @@ import iconv from 'iconv-lite';
 import sharp from 'sharp';
 import { existsSync, readFileSync } from 'node:fs';
 import { EscPosBuilder, normalizePrinterTextDetailed } from './escpos.js';
-import { appendReceiptLine, extractReceiptLineMessage, renderReceiptLinePreview } from './receiptLineContent.js';
+import { appendReceiptLine, extractReceiptLineMessage, renderReceiptLinePreview, renderReceiptLinePreviewPng } from './receiptLineContent.js';
 import { appendSymbolItems, extractSymbolMessageCommands, formatSymbolPreviewLines, SYMBOL_MARKER_RE, SYMBOL_MARKERS_RE } from './symbolContent.js';
 import { renderVerticallyCenteredRaster } from './rasterText.js';
 import { renderDotPreviewPng } from './dotPreview.js';
@@ -27,7 +27,14 @@ export function parsePrintTemplateOptions(content, prefix = '!') {
   let copies = 1;
   const lines = [];
 
-  for (const line of String(content ?? '').replace(/\r/g, '').split('\n')) {
+  const input = String(content ?? '').replace(/\r\n?/g, '\n').split('\n');
+  let receiptBody = false;
+  for (const [index, line] of input.entries()) {
+    if (extractReceiptLineMessage(line, prefix) != null && lines.every(previous => !previous.trim())) {
+      receiptBody = true;
+      lines.push(...input.slice(index));
+      break;
+    }
     if (noHeaderRe.test(line)) {
       omitHeader = true;
       continue;
@@ -40,7 +47,8 @@ export function parsePrintTemplateOptions(content, prefix = '!') {
     lines.push(line);
   }
 
-  const cleaned = lines.join('\n').replace(/^\n+|\n+$/g, '');
+  const joined = lines.join('\n');
+  const cleaned = receiptBody ? joined.trimStart() : joined.replace(/^\n+|\n+$/g, '');
   validateTemplateIncrementTokens(cleaned, copies);
   return { content: cleaned, copies, omitHeader };
 }
@@ -104,10 +112,11 @@ export async function buildPrintJob(message, config, options = {}) {
 
   const receiptLineDocument = extractReceiptLineMessage(printableMessage.content ?? '', config.messageCommandPrefix);
   if (receiptLineDocument != null) {
-    const unsupportedChars = unsupportedPrinterCharacters(receiptLineDocument);
-    const jobConfig = imageModeConfig(config, unsupportedChars);
-    if (unsupportedChars.length > 0) warnings.push(imageModeWarning(unsupportedChars));
-    await appendReceiptLine(printer, receiptLineDocument, jobConfig, warnings, { textPrintImages });
+    await appendReceiptLine(printer, receiptLineDocument, config, warnings, {
+      textPrintImages,
+      allowCommand: config.rawEscposAdminUserIds?.includes(message.author?.id)
+        && config.rawEscposAdminUserIds.includes(options.requesterId ?? message.author?.id)
+    });
     if (options.omitCut !== true) printer.cut(config.cutMode);
     return {
       bytes: printer.build(),
@@ -833,6 +842,10 @@ export async function buildPreviewImage(message, config) {
     const images = await buildNoteRasterImages(noteCommand, config);
     return stackImagesCentered(images, config.printWidthDots ?? 384);
   }
+
+  const template = parsePrintTemplateOptions(previewContent, config.messageCommandPrefix);
+  const receipt = extractReceiptLineMessage(renderPrintTemplateCopy(template.content, 0), config.messageCommandPrefix);
+  if (receipt != null) return renderReceiptLinePreviewPng(receipt, config);
 
   const lines = await buildPreviewRows(message, config);
   try {

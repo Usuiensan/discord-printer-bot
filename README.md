@@ -167,7 +167,7 @@ ReceiptLine 記法でレシートを記述したい場合は、投稿の先頭�
 - `{code:...; option:qrcode}`: QR/バーコード
 - `{image:...}`: PNG base64 画像
 
-ReceiptLine の完全な仕様のうち、印刷でよく使う範囲から対応しています。未知のプロパティと `{command:...}` は無視します。
+OFSC ReceiptLine V1.0 に基づいて組版します。デバイス固有コマンドを送信できるのは raw ESC/POS 管理者のみです。
 
 ## 同一テンプレートの連続印刷
 

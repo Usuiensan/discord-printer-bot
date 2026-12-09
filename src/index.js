@@ -355,6 +355,7 @@ function enqueueReprint(message, targetMessage) {
     let updatesMergeState = false;
     for (let copyIndex = 0; copyIndex < templateOptions.copies; copyIndex += 1) {
       const job = await buildPrintJob(targetMessage, config, {
+        requesterId: message.author.id,
         printHeader: !omitHeader,
         omitHeader,
         printNumber,

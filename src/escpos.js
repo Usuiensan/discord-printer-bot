@@ -414,7 +414,7 @@ export class EscPosBuilder {
     return this;
   }
 
-  qrCode(value, { moduleSize = 6, errorCorrection = 'M' } = {}) {
+  qrCode(value, { moduleSize = 6, errorCorrection = 'M', align = 'center' } = {}) {
     const data = Buffer.from(value, 'utf8');
     if (data.length === 0 || data.length > 7089) return this;
 
@@ -431,7 +431,7 @@ export class EscPosBuilder {
     const pH = (storeLength >> 8) & 0xff;
 
     const previousAlign = this.currentAlign;
-    this.align('center');
+    this.align(align);
     this.raw(Buffer.from([GS, 0x28, 0x6b, 0x04, 0x00, 0x31, 0x41, 0x32, 0x00]));
     this.raw(Buffer.from([GS, 0x28, 0x6b, 0x03, 0x00, 0x31, 0x43, safeModuleSize]));
     this.raw(Buffer.from([GS, 0x28, 0x6b, 0x03, 0x00, 0x31, 0x45, errorValue]));
@@ -542,7 +542,7 @@ export class EscPosBuilder {
     return this;
   }
 
-  async image(inputBuffer, { maxWidth = this.widthDots, dither = 'ordered', threshold = 170, enlarge = false } = {}) {
+  async image(inputBuffer, { maxWidth = this.widthDots, dither = 'ordered', threshold = 170, enlarge = false, align = 'center' } = {}) {
     const png = await sharp(inputBuffer, { animated: false })
       .rotate()
       .flatten({ background: '#ffffff' })
@@ -579,7 +579,7 @@ export class EscPosBuilder {
     const MAX_RASTER_BAND_HEIGHT = 1024;
 
     const previousAlign = this.currentAlign;
-    this.align('center');
+    this.align(align);
     for (let yOffset = 0; yOffset < info.height; yOffset += MAX_RASTER_BAND_HEIGHT) {
       const bandHeight = Math.min(MAX_RASTER_BAND_HEIGHT, info.height - yOffset);
       const yL = bandHeight & 0xff;

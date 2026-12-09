@@ -211,20 +211,7 @@ npm run check
 `!receiptline` または `!rl` で ReceiptLine 文書として本文を解釈します。`!preview` と組み合わせると同じ内容を PNG プレビューにします。
 対応記法の詳細は [RECEIPTLINE.md](RECEIPTLINE.md) を参照してください。
 
-実装済み:
-
-- 列区切り `|`
-- `{width:...}` / `{w:...}`
-- `{border:space|none|line|2}` / `{b:...}`
-- `{align:left|center|right}` / `{a:...}`
-- `{text:wrap|nowrap}` / `{t:...}`
-- 水平線 `---`
-- カット `===`
-- 下線 `_`、強調 `"`、白黒反転 `` ` ``、倍角 `^`
-- `{code:...; option:...}` の QR/主要バーコード
-- `{image:...}` の PNG base64 画像
-
-未知のプロパティ、コメント、ReceiptLine の `{command:...}` は安全のため無視します。デバイス固有コマンドが必要な場合は、既存の raw ESC/POS 許可ユーザー機能を使ってください。
+デバイス固有の `{command:...}` / `{x:...}` を送れるのは、`RAW_ESCPOS_ADMIN_USER_IDS` に登録された投稿者だけです。再印刷では依頼者にも同じ権限が必要です。1文書内のコマンドの合計に `RAW_ESCPOS_MAX_BYTES` を適用します。プレビューではコマンドを実行しません。
 
 ## raw ESC/POS 権限
 
