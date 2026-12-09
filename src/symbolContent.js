@@ -50,6 +50,15 @@ const ONE_D_TYPES = new Set([
   'gs1_databar_expanded'
 ]);
 const ROTATED_BARCODE_MAX_LENGTH_DOTS = 2048;
+const alignment = ['left', 'center', 'right'];
+const oneDimensionalOptions = { width: [2, 6], height: [1, 255], hri: ['none', 'above', 'below', 'both'], align: alignment };
+const dataBarOptions = { moduleWidth: [2, 8], expandedStackedMaxWidth: [2, 384] };
+const symbolOptions = {
+  qr: { moduleSize: [1, 16], errorCorrection: ['L', 'M', 'Q', 'H'], align: alignment },
+  pdf417: { moduleWidth: [2, 8], rowHeight: [2, 8], errorCorrection: [0, 8] },
+  maxicode: { mode: [2, 6] },
+  composite: dataBarOptions
+};
 
 export const SYMBOL_MARKER_RE = /^\u0000SYMBOL(\d+)\u0000$/;
 export const SYMBOL_MARKERS_RE = /\u0000SYMBOL\d+\u0000/g;
@@ -80,16 +89,16 @@ export async function appendSymbolItems(printer, commands, config) {
 
   for (const [index, item] of items.entries()) {
     try {
-      await printSymbolItem(printer, item, config, index, items.length);
+      await printSymbolItem(printer, item, config, index);
     } catch (error) {
       throw new Error(`#${index + 1} ${item.type} ${item.data}: ${error.message}`);
     }
   }
 }
 
-async function printSymbolItem(printer, { type, data, compositeData, lineType, rotation = 0, printText = true }, config, index, total) {
+async function printSymbolItem(printer, { type, data, compositeData, lineType, rotation = 0, printText = true, options = {} }, config, index) {
   const rotated = Number(rotation) === 90;
-  validateSymbolInput(type, data, compositeData, config, { rotated });
+  validateSymbolInput(type, data, compositeData, config, { rotated, width: options.width });
 
   if (index > 0) printer.feed(1);
 
@@ -98,7 +107,7 @@ async function printSymbolItem(printer, { type, data, compositeData, lineType, r
     const barcodeConfig = rotated
       ? { ...config, printWidthDots: ROTATED_BARCODE_MAX_LENGTH_DOTS }
       : config;
-    const barcodeOptions = barcodeOptionsFor(type, data, barcodeConfig);
+    const barcodeOptions = { ...barcodeOptionsFor(type, data, barcodeConfig), ...options };
     if (!printText) barcodeOptions.hri = 'none';
     if (rotated) {
       await printRotatedBarcodeImage(printer, type, data, printText, config);
@@ -106,18 +115,19 @@ async function printSymbolItem(printer, { type, data, compositeData, lineType, r
       printer.barcode(type, preparedData, barcodeOptions);
     }
   } else if (TWO_D_GS1_TYPES.has(type)) {
-    printer.gs1DataBar2d(type, data);
+    printer.gs1DataBar2d(type, data, options);
   } else if (type === 'qr') {
     printer.qrCode(data, {
       moduleSize: config.qrModuleSize,
-      errorCorrection: config.qrErrorCorrection
+      errorCorrection: config.qrErrorCorrection,
+      ...options
     });
   } else if (type === 'pdf417') {
-    printer.pdf417(data);
+    printer.pdf417(data, options);
   } else if (type === 'maxicode') {
-    printer.maxicode(data);
+    printer.maxicode(data, options);
   } else if (type === 'composite') {
-    printer.compositeSymbology(lineType || 'gs1_databar_omni', data, compositeData);
+    printer.compositeSymbology(lineType || 'gs1_databar_omni', data, compositeData, options);
   } else {
     throw new Error(`Unsupported symbol type: ${type}`);
   }
@@ -216,7 +226,7 @@ export function parseSymbolMessageCommands(content, prefix = '!') {
   return commands.length > 0 ? commands : null;
 }
 
-export function extractSymbolMessageCommands(content, prefix = '!') {
+export function extractSymbolMessageCommands(content, prefix = '!', blockMarkers) {
   const commands = [];
   const textLines = [];
   const markedLines = [];
@@ -232,7 +242,7 @@ export function extractSymbolMessageCommands(content, prefix = '!') {
     if (command) {
       if (command.type === 'qr' && isMultilineQrUrl(command.data)) {
         const continuation = [];
-        while (index + 1 < lines.length && !looksLikeSymbolCommand(lines[index + 1], prefix)) {
+        while (index + 1 < lines.length && !blockMarkers?.has(lines[index + 1]) && !looksLikeSymbolCommand(lines[index + 1], prefix)) {
           continuation.push(lines[++index]);
         }
         if (continuation.length > 0) {
@@ -284,6 +294,31 @@ function parseSymbolCommandLine(line, prefix = '!') {
   if (!trimmed.startsWith(prefix)) return null;
 
   const body = trimmed.slice(prefix.length).trim();
+  const configured = body.match(/^print-code-with\s+(\S+)\s+(.+?)\s+--\s+(.+)$/i);
+  if (/^print-code-with(?:\s|$)/i.test(body)) {
+    if (!configured) throw new Error(`使い方: ${prefix}print-code-with 種別 設定=値 -- データ`);
+    const type = normalizeTypeToken(configured[1]);
+    const fields = ONE_D_TYPES.has(type) ? oneDimensionalOptions
+      : TWO_D_GS1_TYPES.has(type) ? dataBarOptions : Object.hasOwn(symbolOptions, type) ? symbolOptions[type] : {};
+    const options = {};
+    for (const entry of configured[2].split(/\s+/)) {
+      const [key, value, ...extra] = entry.split('=');
+      if (!Object.hasOwn(fields, key) || !value || extra.length || Object.hasOwn(options, key)) {
+        throw new Error(`不正なコード設定: ${entry}`);
+      }
+      const allowed = fields[key];
+      if (typeof allowed[0] === 'number') {
+        if (!/^\d+$/.test(value) || Number(value) < allowed[0] || Number(value) > allowed[1]) {
+          throw new Error(`${key} は ${allowed[0]}～${allowed[1]} で指定してください`);
+        }
+        options[key] = Number(value);
+      } else {
+        if (!allowed.includes(value)) throw new Error(`${key} は ${allowed.join(' / ')} で指定してください`);
+        options[key] = value;
+      }
+    }
+    return { ...parseSymbolData(type, splitCommandArgs(configured[3]), prefix), options };
+  }
   const match = body.match(/^(print-code-90-notext|print-code-notext-90|barcode-90-notext|barcode-notext-90|print-code-90|print-code90|barcode-90|barcode90|code-90|code90|print-code-notext|code-notext|barcode-notext|qr-notext|print-code|code|コード|barcode|qr)\b\s*([\s\S]*)$/i);
   if (!match) return null;
 
@@ -307,15 +342,18 @@ function parseSymbolCommandLine(line, prefix = '!') {
   if (!typeToken || dataParts.length === 0) {
     throw new Error(`使い方: ${prefix}print-code qr https://example.com`);
   }
+  return { ...parseSymbolData(normalizeTypeToken(typeToken), dataParts, prefix), printText, rotation };
+}
 
-  return {
-    type: normalizeTypeToken(typeToken),
-    data: dataParts.join(' '),
-    compositeData: '',
-    lineType: '',
-    printText,
-    rotation
-  };
+function parseSymbolData(type, parts, prefix) {
+  if (type === 'composite') {
+    if (parts.length !== 3) {
+      throw new Error(`使い方: ${prefix}print-code composite 一次元コード種別 "一次元データ" "補助データ"`);
+    }
+    const [lineType, data, compositeData] = parts;
+    return { type, lineType: normalizeTypeToken(lineType), data, compositeData };
+  }
+  return { type, data: parts.join(' '), compositeData: '', lineType: '' };
 }
 
 function splitCommandArgs(value) {
@@ -401,7 +439,7 @@ function validateSymbolInput(type, data, compositeData, config = {}, options = {
     type,
     data,
     options.rotated ? ROTATED_BARCODE_MAX_LENGTH_DOTS : (config.printWidthDots ?? 384),
-    options.rotated ? 3 : 2
+    options.rotated ? 3 : (options.width ?? 2)
   );
   if (type === 'code128c') {
     validateCode128CInput(data);

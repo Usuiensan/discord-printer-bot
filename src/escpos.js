@@ -22,6 +22,8 @@ export class EscPosBuilder {
     this.rotate180 = rotate180;
     this.currentAlign = 'left';
     this.parts = [];
+    this.printSettings = new Map();
+    this.pageModeActive = false;
     if (rotate180) {
       this.head = [];
       this.groups = [{ segments: [], states: [], cut: null, preCutFeed: 0 }];
@@ -44,12 +46,31 @@ export class EscPosBuilder {
 
   raw(buffer) {
     const copy = Buffer.from(buffer);
+    const setting = printSettingKey(copy);
+    if (setting === 'reset') {
+      this.printSettings.clear();
+      this.pageModeActive = false;
+    } else if (setting) {
+      this.printSettings.delete(setting);
+      this.printSettings.set(setting, copy);
+    }
     if (this.rotate180) {
       updateModalState(this.modalState, copy);
       (this.pageBlock ?? this.pending).push(copy);
     }
     else this.parts.push(copy);
     return this;
+  }
+
+  async withPrintSettings(print) {
+    if (this.pageModeActive) throw new Error('ReceiptLineブロックの前にページモードを終了してください');
+    const settings = [...this.printSettings.values()];
+    const align = this.currentAlign;
+    await print();
+    if (!this.rotate180) this.initialize();
+    else this.leftMargin(0).printAreaWidth(this.widthDots);
+    for (const command of settings) this.raw(command);
+    this.currentAlign = align;
   }
 
   enableJapaneseMode() {
@@ -235,6 +256,7 @@ export class EscPosBuilder {
       this.pendingState = { ...this.modalState };
     }
     this.raw(Buffer.from([ESC, enabled ? 0x4c : 0x53]));
+    this.pageModeActive = enabled;
     if (this.rotate180 && !enabled && this.pageBlock) {
       this.groups.at(-1).segments.push(this.pageBlock);
       this.groups.at(-1).states ??= [];
@@ -370,7 +392,7 @@ export class EscPosBuilder {
     return this;
   }
 
-  barcode(type, value, { width = 3, height = 96, hri = 'below' } = {}) {
+  barcode(type, value, { width = 3, height = 96, hri = 'below', align = 'center' } = {}) {
     // Code Set C may contain binary codewords (including 0x00), so preserve
     // Buffers supplied by symbolContent instead of converting them as ASCII.
     const data = Buffer.isBuffer(value) ? Buffer.from(value) : Buffer.from(value, 'ascii');
@@ -403,7 +425,7 @@ export class EscPosBuilder {
     }
 
     const previousAlign = this.currentAlign;
-    this.align('center');
+    this.align(align);
     this.raw(Buffer.from([GS, 0x48, hriMap[hri] ?? hriMap.below]));
     this.raw(Buffer.from([GS, 0x77, Math.min(Math.max(width, 2), 6)]));
     this.raw(Buffer.from([GS, 0x68, Math.min(Math.max(height, 1), 255)]));
@@ -641,6 +663,23 @@ export class EscPosBuilder {
 }
 
 const CAN = 0x18;
+
+function printSettingKey(buffer) {
+  const [prefix, command] = buffer.subarray(0, 2);
+  if (prefix === ESC) {
+    if (command === 0x40 && buffer.length === 2) return 'reset';
+    if (command === 0x44 && buffer.at(-1) === 0) return 'tabs';
+    if (command === 0x32 && buffer.length === 2 || command === 0x33 && buffer.length === 3) return 'lineSpacing';
+    if (buffer.length === 3 && [0x20, 0x21, 0x2d, 0x45, 0x47, 0x4d, 0x56, 0x61, 0x7b].includes(command)) {
+      return `esc:${command}`;
+    }
+  }
+  if (prefix === GS && (buffer.length === 3 && [0x21, 0x42, 0x62].includes(command)
+    || buffer.length === 4 && [0x4c, 0x50, 0x57].includes(command))) return `gs:${command}`;
+  if (prefix === FS && (command === 0x2d && buffer.length === 3
+    || command === 0x28 && buffer.length === 7 && buffer[2] === 0x41 && buffer[5] === 0x30)) return `fs:${command}`;
+  return null;
+}
 
 function modalState(lineSpacing) {
   return {

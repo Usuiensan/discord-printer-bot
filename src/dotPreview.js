@@ -170,7 +170,7 @@ async function prepareBlockImage(block, config) {
         bcid: 'qrcode',
         text,
         scale: block.moduleSize ?? 6,
-        eclevel: config.qrErrorCorrection ?? 'M'
+        eclevel: block.errorCorrection ?? config.qrErrorCorrection ?? 'M'
       });
       return await pngToGray(png);
     } catch {

@@ -1,9 +1,10 @@
 import emojiRegex from 'emoji-regex';
 import iconv from 'iconv-lite';
 import sharp from 'sharp';
+import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { EscPosBuilder, normalizePrinterTextDetailed } from './escpos.js';
-import { appendReceiptLine, extractReceiptLineMessage, renderReceiptLinePreview, renderReceiptLinePreviewPng } from './receiptLineContent.js';
+import { appendReceiptLine, compileDiscordReceiptLines, extractReceiptLineMessage, renderReceiptLinePreview, renderReceiptLinePreviewPng } from './receiptLineContent.js';
 import { appendSymbolItems, extractSymbolMessageCommands, formatSymbolPreviewLines, SYMBOL_MARKER_RE, SYMBOL_MARKERS_RE } from './symbolContent.js';
 import { renderVerticallyCenteredRaster } from './rasterText.js';
 import { renderDotPreviewPng } from './dotPreview.js';
@@ -19,6 +20,34 @@ const INLINE_IMAGE_MARKERS_RE = /\u0000INLINEIMAGE:[^\u0000]*\u0000/g;
 const TEMPLATE_INCREMENT_RE = /\{\{increment:(\d+)\}\}/gi;
 const TEMPLATE_COPY_LIMIT = 100;
 
+function receiptBlockBoundary(line, prefix) {
+  const command = line.trim().toLowerCase();
+  if (command === prefix + 'begin-rl') return 'begin';
+  if (command === prefix + 'end-rl') return 'end';
+  return null;
+}
+
+function extractReceiptLineBlocks(content, prefix = '!') {
+  const blocks = new Map();
+  const lines = [];
+  let document;
+  for (const line of content.split('\n')) {
+    const boundary = receiptBlockBoundary(line, prefix);
+    if (boundary === 'begin' && !document) {
+      document = [];
+    } else if (boundary === 'end' && document) {
+      const marker = 'RECEIPT-BLOCK-' + randomUUID();
+      blocks.set(marker, extractReceiptLineMessage(prefix + 'rl\n' + document.join('\n'), prefix));
+      lines.push(marker);
+      document = undefined;
+    } else {
+      (document ?? lines).push(line);
+    }
+  }
+  if (document) throw new Error(`ReceiptLineブロックを ${prefix}end-rl で閉じてください`);
+  return { blocks, content: lines.join('\n') };
+}
+
 export function parsePrintTemplateOptions(content, prefix = '!') {
   const escapedPrefix = escapeRegex(String(prefix || '!'));
   const noHeaderRe = new RegExp(`^\\s*${escapedPrefix}(?:noheader|header\\s+off)\\s*$`, 'i');
@@ -29,7 +58,14 @@ export function parsePrintTemplateOptions(content, prefix = '!') {
 
   const input = String(content ?? '').replace(/\r\n?/g, '\n').split('\n');
   let receiptBody = false;
+  let inReceiptBlock = false;
   for (const [index, line] of input.entries()) {
+    const boundary = receiptBlockBoundary(line, prefix);
+    if (boundary === 'begin' || inReceiptBlock) {
+      inReceiptBlock = boundary !== 'end';
+      lines.push(line);
+      continue;
+    }
     if (extractReceiptLineMessage(line, prefix) != null && lines.every(previous => !previous.trim())) {
       receiptBody = true;
       lines.push(...input.slice(index));
@@ -111,12 +147,14 @@ export async function buildPrintJob(message, config, options = {}) {
   }
 
   const receiptLineDocument = extractReceiptLineMessage(printableMessage.content ?? '', config.messageCommandPrefix);
+  const receiptLineOptions = {
+    textPrintImages,
+    commandBudget: { used: 0 },
+    allowCommand: !options.preview && config.rawEscposAdminUserIds?.includes(message.author?.id)
+      && config.rawEscposAdminUserIds.includes(options.requesterId ?? message.author?.id)
+  };
   if (receiptLineDocument != null) {
-    await appendReceiptLine(printer, receiptLineDocument, config, warnings, {
-      textPrintImages,
-      allowCommand: config.rawEscposAdminUserIds?.includes(message.author?.id)
-        && config.rawEscposAdminUserIds.includes(options.requesterId ?? message.author?.id)
-    });
+    await appendReceiptLine(printer, receiptLineDocument, config, warnings, receiptLineOptions);
     if (options.omitCut !== true) printer.cut(config.cutMode);
     return {
       bytes: printer.build(),
@@ -125,10 +163,9 @@ export async function buildPrintJob(message, config, options = {}) {
     };
   }
 
-  const symbolExtraction = extractSymbolMessageCommands(printableMessage.content ?? '', config.messageCommandPrefix);
-  const contentMessage = symbolExtraction.commands.length > 0
-    ? { ...printableMessage, content: symbolExtraction.markedText }
-    : printableMessage;
+  const { blocks, content } = extractReceiptLineBlocks(printableMessage.content, config.messageCommandPrefix);
+  const symbolExtraction = extractSymbolMessageCommands(content, config.messageCommandPrefix, blocks);
+  const contentMessage = { ...printableMessage, content: symbolExtraction.commands.length ? symbolExtraction.markedText : content };
   const { text, imageItems, urls } = await extractMessageContent(contentMessage, config);
   const unsupportedChars = await collectJobUnsupportedCharacters(contentMessage, text, imageItems, config);
   const jobConfig = imageModeConfig(config, unsupportedChars);
@@ -144,6 +181,9 @@ export async function buildPrintJob(message, config, options = {}) {
     imageItems,
     imageState,
     textPrintImages,
+    receiptLineBlocks: blocks,
+    receiptLineOptions,
+    preview: options.preview,
     symbolCommands: symbolExtraction.commands
   });
 
@@ -476,6 +516,7 @@ export function interpretPrintBytes(bytes, config = {}) {
   let barcodeHeightDots = 96;
   let barcodeHri = 'below';
   let qrModuleSize = config.qrModuleSize ?? 6;
+  let qrErrorCorrection = config.qrErrorCorrection ?? 'M';
   let pdf417ModuleWidth = 3;
   let pdf417RowHeight = 8;
   let pdf417ErrorCorrection = 3;
@@ -748,6 +789,8 @@ export function interpretPrintBytes(bytes, config = {}) {
         i += 5 + payloadLength;
         if (cn === 0x31 && fn === 0x43) {
           qrModuleSize = params[0] ?? qrModuleSize;
+        } else if (cn === 0x31 && fn === 0x45) {
+          qrErrorCorrection = ['L', 'M', 'Q', 'H'][params[0] - 48] ?? qrErrorCorrection;
         } else if (cn === 0x30 && fn === 0x43) {
           pdf417ModuleWidth = params[0] ?? pdf417ModuleWidth;
         } else if (cn === 0x30 && fn === 0x44) {
@@ -761,7 +804,8 @@ export function interpretPrintBytes(bytes, config = {}) {
             pushBlockLine(formatSymbolPreviewLines([{ type: 'qr' }])[0], {
               kind: 'qr',
               data: storedSymbolData.get(cn) ?? Buffer.alloc(0),
-              moduleSize: qrModuleSize
+              moduleSize: qrModuleSize,
+              errorCorrection: qrErrorCorrection
             });
           } else if (cn === 0x30) {
             pushBlockLine(formatSymbolPreviewLines([{ type: 'pdf417' }])[0], {
@@ -813,7 +857,7 @@ export function interpretPrintBytes(bytes, config = {}) {
   return lines;
 }
 
-async function buildPreviewRows(message, config) {
+async function buildPreviewRows(message, config, format = 'text') {
   const previewContent = stripPreviewCommand(message.content ?? '', config.messageCommandPrefix);
   const templateOptions = parsePrintTemplateOptions(previewContent, config.messageCommandPrefix);
   const content = renderPrintTemplateCopy(templateOptions.content, 0);
@@ -829,7 +873,7 @@ async function buildPreviewRows(message, config) {
   const job = await buildPrintJob(
     { ...message, content: previewContent },
     { ...config, printRotate180: false, printAuthorAvatar: false },
-    { printHeader: false, omitCut: true }
+    { printHeader: false, omitCut: true, preview: format }
   );
   const lines = interpretPrintBytes(job.bytes, config);
   return lines.length > 0 ? lines : [previewLine('[印刷できる本文がありません]')];
@@ -847,7 +891,7 @@ export async function buildPreviewImage(message, config) {
   const receipt = extractReceiptLineMessage(renderPrintTemplateCopy(template.content, 0), config.messageCommandPrefix);
   if (receipt != null) return renderReceiptLinePreviewPng(receipt, config);
 
-  const lines = await buildPreviewRows(message, config);
+  const lines = await buildPreviewRows(message, config, 'image');
   try {
     // Dot-accurate preview: 1 pixel = 1 print dot.
     return await renderDotPreviewPng(lines, config);
@@ -904,12 +948,29 @@ async function printTextBlock(printer, text, warnings, options = {}) {
   const blockOptions = { ...options, rasterBatch };
   const layoutState = createLayoutState(options.config ?? {});
   let previousLineWasSymbol = false;
-  const rawLines = printableText.trim().split(/\r?\n/);
+  const rawLines = compileDiscordReceiptLines(printableText.trim().split(/\r?\n/));
   for (const rawLine of rawLines) {
     // Lines inside a >>> quote carry a '> ' prefix added by the markdown
     // formatter; position markers must still be recognized there, or the
     // raw marker leaks into the text and the symbol is never printed.
     const markerLine = rawLine.replace(/^> /, '');
+    const receiptDocument = options.receiptLineBlocks?.get(markerLine.trim());
+    if (receiptDocument != null) {
+      previousLineWasSymbol = false;
+      await flushRasterBatch(printer, rasterBatch, options.config);
+      await printer.withPrintSettings(async () => {
+        if (options.preview === 'image') {
+          const png = await renderReceiptLinePreviewPng(receiptDocument, options.config);
+          await printer.image(png, { dither: 'threshold', threshold: options.config.textImageThreshold ?? 170 });
+        } else if (options.preview === 'text') {
+          printer.align('left');
+          for (const row of renderReceiptLinePreview(receiptDocument, options.config)) printer.line(row.text);
+        } else {
+          await appendReceiptLine(printer, receiptDocument, options.config, warnings, options.receiptLineOptions);
+        }
+      });
+      continue;
+    }
     const symbolMatch = markerLine.trim().match(SYMBOL_MARKER_RE);
     if (symbolMatch) {
       await flushRasterBatch(printer, rasterBatch, options.config);

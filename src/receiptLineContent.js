@@ -3,6 +3,7 @@ import sharp from 'sharp';
 import { existsSync } from 'node:fs';
 import { renderVerticallyCenteredRaster } from './rasterText.js';
 import { normalizePrinterTextDetailed } from './escpos.js';
+import { findMalformedRawEscposPatterns } from './rawEscpos.js';
 
 const { commands } = receiptline;
 const drawingMethods = [
@@ -50,14 +51,14 @@ function propertyLine(line, cpl) {
   return match[1] + '{' + Array.from(members, ([k, v]) => k + ':' + v).join(';') + '}' + match[3];
 }
 
-function layout(document, config) {
+function layout(document, config, backend = {}) {
   const cpl = Math.max(1, Math.floor((config.printWidthDots ?? 384) / 12));
   const source = String(document).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
     .replace(/(\{[ \t]*(?:image|i)[ \t]*:[ \t]*)([a-zA-Z0-9+/=\s]+)(?=[;}])/g,
       (_, prefix, data) => prefix + data.replace(/\s/g, ''))
     .split('\n').map(line => propertyLine(line, cpl)).join('\n');
   const operations = [];
-  const command = { ...commands.base };
+  const command = { ...commands.base, ...backend };
   for (const name of drawingMethods) {
     command[name] = (...args) => {
       operations.push([name, ...args]);
@@ -67,6 +68,33 @@ function layout(document, config) {
   const settings = { cpl, encoding: 'cp932', cutting: false, spacing: false, margin: 0, marginRight: 0, gradient: true, gamma: 1.8, threshold: 128 };
   receiptline.transform(source, { ...settings, command });
   return { operations, settings };
+}
+
+export function compileDiscordReceiptLines(lines) {
+  const extensions = [];
+  const document = lines.map(line => {
+    // Keep device directives, Discord markers and text that ReceiptLine would normalize.
+    if (!line || /^\s*!|[\x00-\x1f\x7f]/.test(line) || line !== line.normalize()) {
+      return '{command:' + (extensions.push(line) - 1) + '}';
+    }
+    return line.replace(/[\\{}|~_"`^=\- ]/g, char => '\\x' + char.charCodeAt(0).toString(16));
+  }).join('\n');
+  const { operations } = layout(document, {}, {
+    arrayFrom: text => text ? [text] : [],
+    // The Discord backend retains the existing wrapping, measured in printer columns.
+    measureText: () => 1
+  });
+  let line = '';
+  const compiled = [];
+  for (const [name, value] of operations) {
+    if (name === 'text') line += value;
+    if (name === 'lf') {
+      compiled.push(line);
+      line = '';
+    }
+    if (name === 'command') compiled.push(extensions[Number(value)]);
+  }
+  return compiled;
 }
 
 export function renderReceiptLinePreview(document, config = {}) {
@@ -204,7 +232,7 @@ export async function appendReceiptLine(printer, document, config = {}, warnings
     backend.svgHeight = 0;
   }
 
-  let commandBytes = 0;
+  const commandBudget = options.commandBudget ?? { used: 0 };
   for (const [name, ...args] of operations) {
     if (name === 'cut') {
       await flushRaster();
@@ -212,8 +240,10 @@ export async function appendReceiptLine(printer, document, config = {}, warnings
     } else if (name === 'command') {
       if (!options.allowCommand) continue;
       const bytes = Buffer.from(args[0], 'latin1');
-      commandBytes += bytes.length;
-      if (commandBytes > (config.rawEscposMaxBytes ?? 4096)) throw new Error('ReceiptLine command の上限は ' + (config.rawEscposMaxBytes ?? 4096) + ' bytes です');
+      commandBudget.used += bytes.length;
+      if (commandBudget.used > (config.rawEscposMaxBytes ?? 4096)) throw new Error('ReceiptLine command の上限は ' + (config.rawEscposMaxBytes ?? 4096) + ' bytes です');
+      const malformed = findMalformedRawEscposPatterns(bytes);
+      if (malformed.length > 0) throw new Error(`不正なReceiptLine commandを拒否しました: ${malformed.join(', ')}`);
       await flushRaster();
       if (raster) {
         printer.leftMargin(backend.lineMargin * 12).printAreaWidth(backend.lineWidth * 12);

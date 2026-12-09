@@ -137,6 +137,27 @@ TEXT_IMAGE_THRESHOLD=170
 
 ## ReceiptLine
 
+従来のDiscord本文は、内部でReceiptLineに変換して印刷します。従来のコマンド、文字幅、添付画像と絵文字の扱いは従来どおりです。
+
+同じ投稿で従来のコマンドとReceiptLineの表などを使う場合は、ReceiptLine部分を `!begin-rl` と `!end-rl` で囲みます。複数のブロックを置けます。列幅や罫線の設定は各ブロック内に適用されます。`!preview` も使えます。
+
+```text
+!noheader
+納品明細
+!begin-rl
+{border:line; width:* 4 8}
+|品名 | 数| 金額|
+-
+|りんご | 2| 300|
+!end-rl
+!img-notext 1
+ありがとうございました
+```
+
+ブロックの前後で従来の揃えや文字サイズなどの設定を引き継ぎます。ページモードを使う場合は、`!page end` の後にブロックを置いてください。
+
+ブロック内で `{command:...}` を使うには、投稿者と再印刷依頼者の両方にraw管理者権限が必要です。バイト上限は投稿全体に適用し、不正な命令長のデータは拒否します。プレビューではデバイスコマンドを省略します。
+
 ReceiptLine 記法でレシートを記述したい場合は、投稿の先頭に `!receiptline` または `!rl` を付けます。`!preview` と組み合わせると印刷前にプレビューできます。
 対応記法の詳細は [RECEIPTLINE.md](RECEIPTLINE.md) を参照してください。
 
@@ -228,6 +249,16 @@ OFSC ReceiptLine V1.0 に基づいて組版します。デバイス固有コマ�
 通常のURL投稿はURL文字列として印字されます。QRコードも欲しい場合はURL行とは別に `!qr URL` を書きます。QRだけ欲しい場合は `!qr URL` の行だけを書きます。
 
 コード種別やデータ文字列は印字されず、コード本体だけが印字されます。以下の `-notext` 系も互換用に使えます。
+
+コードごとに設定を変える場合は `!print-code-with 種別 設定=値 ... -- データ` を使います。
+
+```text
+!print-code-with qr align=left moduleSize=4 errorCorrection=Q -- https://example.com
+!print-code-with code128 width=4 height=48 hri=above -- ABC
+!print-code-with pdf417 moduleWidth=3 rowHeight=5 errorCorrection=4 -- ABC123
+```
+
+一次元バーコードには `width`、`height`、`hri` と `align`、QRには `moduleSize`、`errorCorrection` と `align` を指定できます。PDF417には `moduleWidth`、`rowHeight`、`errorCorrection`、MaxiCodeには `mode`、二次元GS1 DataBarとCompositeには `moduleWidth` と `expandedStackedMaxWidth` を設定できます。
 `!preview` では確認用に `[QRコード]` や `[バーコード]` とだけ表示され、データ文字列は表示されません。
 バーコード下の人間可読テキストを出すかどうかは管理者設定 `BARCODE_HRI` で切り替えます。出したくない場合は管理者に `BARCODE_HRI=none` を設定してもらってください。
 
@@ -315,7 +346,7 @@ URLのクエリ値を複数行にしたい場合は、URLを改行の手前（�
 | `gs1_databar_stacked`          | `databar_stacked`                                              | ASCIIのみ。2D GS1 DataBar系                                                                   |
 | `gs1_databar_stacked_omni`     | `databar_stacked_omni`                                         | ASCIIのみ。2D GS1 DataBar系                                                                   |
 | `gs1_databar_expanded_stacked` | `databar_expanded_stacked`                                     | ASCIIのみ。2D GS1 DataBar系                                                                   |
-| `composite`                    | なし                                                           | 現在の本文コマンドでは補助データ指定が限定的です。失敗する場合は管理者に相談                  |
+| `composite`                    | なし                                                           | `!print-code composite <一次元コード種別> "一次元データ" "補助データ"`                    |
 
 注意:
 
