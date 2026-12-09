@@ -278,7 +278,7 @@ export async function renderDotPreviewPng(lines, config = {}) {
     let widthDots = 0;
     for (const [index, char] of [...(text ?? '')].entries()) {
       const style = charStyles?.[index] ?? {};
-      let glyph = await getDotGlyph(char, line.small ?? false);
+      let glyph = await getDotGlyph(char, style.small ?? (line.small ?? false));
       if (style.bold || (line.bold && charStyles == null)) glyph = boldDotGlyph(glyph);
       items.push({ char, glyph, style });
       widthDots += glyph.advance * sizeX;

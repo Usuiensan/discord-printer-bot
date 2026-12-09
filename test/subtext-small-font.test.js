@@ -86,3 +86,28 @@ const message = {...NEWS_MESSAGE, content: '!font b\n小さい文字で出す行
 const { bytes} = await buildPrintJob(message, baseConfig(false), { printHeader: false});
 assert.equal(bytes.includes(Buffer.from([0x1b, 0x4d, 0x01])), true);
 });
+
+for (const rotate180 of [false, true]) {
+test(`inline <<...>> switches to Font B mid-line and restores Font A (rotate180: ${rotate180})`, async () => {
+const message = {...NEWS_MESSAGE, content: '8,230<<.2>>円'};
+const { bytes } = await buildPrintJob(message, baseConfig(rotate180), { printHeader: false });
+const runs = fontRuns(bytes).slice(-3);
+assert.deepEqual(runs, [
+  { text: '8,230', font: 0 },
+  { text: '.2', font: 1 },
+  { text: '円', font: 0 }
+]);
+});
+}
+
+test('inline <<...>> works inside !row and preserves ambient !small state', async () => {
+const message = {...NEWS_MESSAGE, content: '!row 82,302円 / 10名 | 8,230<<.2>>円\n!small on\n1<<.5>>倍'};
+const { bytes } = await buildPrintJob(message, baseConfig(false), { printHeader: false });
+const runs = fontRuns(bytes);
+const smallDot = runs.find((run) => run.text === '.2');
+const yenRun = runs.find((run) => run.text === '円');
+const ambientTail = runs.find((run) => run.text.includes('倍'));
+assert.equal(smallDot?.font, 1, '.2 prints in Font B inside !row');
+assert.equal(yenRun?.font, 0, '円 restores Font A after <<.2>>');
+assert.equal(ambientTail?.font, 1, 'ambient !small on remains Font B after inline <<...>>');
+});

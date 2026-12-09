@@ -516,13 +516,13 @@ export function interpretPrintBytes(bytes, config = {}) {
           const pad = Math.max(0, startColumn - currentColumn);
           if (pad > 0) {
             text += ' '.repeat(pad);
-            for (let p = 0; p < pad; p += 1) charStyles.push({ bold: false, underline: false });
+            for (let p = 0; p < pad; p += 1) charStyles.push({ bold: false, underline: false, small: r.small });
             currentColumn += pad;
           }
         }
         text += r.text;
         for (const _char of Array.from(r.text)) {
-          charStyles.push({ bold: r.bold, underline: r.underline });
+          charStyles.push({ bold: r.bold, underline: r.underline, small: r.small });
         }
         currentColumn += runColumns(r);
       }
@@ -1568,6 +1568,17 @@ function currentLayoutColumns(layoutState) {
 }
 
 function rowRightStartDots(right, layoutState, widthDots) {
+  const tokens = parseDiscordStyleTokens(right);
+  if (tokens.some((token) => token.small)) {
+    const sizeX = Math.max(1, layoutState.sizeX ?? 1);
+    let totalDots = 0;
+    for (const token of tokens) {
+      const printable = normalizePrinterTextDetailed(token.text).text;
+      const cellDots = (layoutState.small || token.small) ? 8 : 12;
+      totalDots += displayColumns(printable) * cellDots * sizeX;
+    }
+    return Math.max(0, Math.round(widthDots - totalDots));
+  }
   const columns = currentLayoutColumns(layoutState);
   const columnWidthDots = widthDots / columns;
   const printableRight = normalizePrinterTextDetailed(stripDiscordStyleMarkers(right)).text;
@@ -1682,7 +1693,8 @@ function applyPreviewControlCommand(line, layoutState) {
 function stripDiscordStyleMarkers(text) {
   return String(text)
     .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/__([^_]+)__/g, '$1');
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/<<((?:(?!<<|>>).)+)>>/g, '$1');
 }
 
 function hasWholeBoldMarker(text) {
@@ -1721,13 +1733,18 @@ function printStyledTextLine(printer, line, warnings, baseStyle = {}) {
 }
 
 function printStyledTextInline(printer, line, warnings, baseStyle = {}) {
-  const base = { bold: Boolean(baseStyle.bold), underline: Boolean(baseStyle.underline) };
+  const base = {
+    bold: Boolean(baseStyle.bold),
+    underline: Boolean(baseStyle.underline),
+    small: Boolean(baseStyle.small)
+  };
   const current = { ...base };
   const tokens = parseDiscordStyleTokens(line);
   for (const token of tokens) {
     const desired = {
       bold: base.bold || token.bold,
-      underline: base.underline || token.underline
+      underline: base.underline || token.underline,
+      small: base.small || Boolean(token.small)
     };
     if (desired.bold !== current.bold) {
       printer.bold(desired.bold);
@@ -1737,10 +1754,15 @@ function printStyledTextInline(printer, line, warnings, baseStyle = {}) {
       printer.underline(desired.underline);
       current.underline = desired.underline;
     }
+    if (desired.small !== current.small) {
+      printer.smallText(desired.small);
+      current.small = desired.small;
+    }
     printTextInline(printer, token.text, warnings);
   }
   if (current.bold !== base.bold) printer.bold(base.bold);
   if (current.underline !== base.underline) printer.underline(base.underline);
+  if (current.small !== base.small) printer.smallText(base.small);
 }
 
 function printTextInline(printer, text, warnings) {
@@ -1849,11 +1871,13 @@ export function parseDiscordStyleTokens(line) {
   const tokens = [];
   let index = 0;
   let plain = '';
-  const state = { bold: false, underline: false };
+  const state = { bold: false, underline: false, small: false };
 
   const flush = () => {
     if (!plain) return;
-    tokens.push({ text: plain, ...state });
+    const token = { text: plain, bold: state.bold, underline: state.underline };
+    if (state.small) token.small = true;
+    tokens.push(token);
     plain = '';
   };
 
@@ -1873,6 +1897,21 @@ export function parseDiscordStyleTokens(line) {
         index += 2;
         continue;
       }
+    }
+    if (!state.small && line.startsWith('<<', index)) {
+      const closeIndex = line.indexOf('>>', index + 2);
+      if (closeIndex > index + 2) {
+        flush();
+        state.small = true;
+        index += 2;
+        continue;
+      }
+    }
+    if (state.small && line.startsWith('>>', index)) {
+      flush();
+      state.small = false;
+      index += 2;
+      continue;
     }
     plain += line[index];
     index += 1;

@@ -21,3 +21,20 @@ test('unclosed double underscores remain plain text', () => {
     { text: 'a __not underline', bold: false, underline: false }
   ]);
 });
+
+test('closed double angle brackets are parsed as inline small font', () => {
+  assert.deepEqual(parseDiscordStyleTokens('8,230<<.2>>円'), [
+    { text: '8,230', bold: false, underline: false },
+    { text: '.2', bold: false, underline: false, small: true },
+    { text: '円', bold: false, underline: false }
+  ]);
+});
+
+test('unclosed or empty double angle brackets remain plain text', () => {
+  assert.deepEqual(parseDiscordStyleTokens('a <<not small'), [
+    { text: 'a <<not small', bold: false, underline: false }
+  ]);
+  assert.deepEqual(parseDiscordStyleTokens('a <<>> z'), [
+    { text: 'a <<>> z', bold: false, underline: false }
+  ]);
+});
