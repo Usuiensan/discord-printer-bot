@@ -666,8 +666,18 @@ export function interpretPrintBytes(bytes, config = {}) {
       continue;
     }
     if (b === 0x1c) {
-      // FS & is 2 bytes; FS C / FS - are 3 bytes.
-      i += data[i + 1] === 0x26 ? 2 : 3;
+      if (data[i + 1] === 0x28) {
+        // FS ( fn pL pH <payload>: e.g. FS ( A 02 00 30 m (Kanji font selection)
+        const payloadLength = (data[i + 3] ?? 0) + (data[i + 4] ?? 0) * 256;
+        if (data[i + 2] === 0x41 && payloadLength >= 2 && data[i + 5] === 0x30) {
+          flushRun();
+          state.small = data[i + 6] === 1;
+        }
+        i += 5 + payloadLength;
+      } else {
+        // FS & is 2 bytes; FS C / FS - are 3 bytes.
+        i += data[i + 1] === 0x26 ? 2 : 3;
+      }
       continue;
     }
     if (b === 0x1d) {

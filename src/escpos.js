@@ -111,6 +111,7 @@ export class EscPosBuilder {
   font(value) {
     const font = String(value).toLowerCase() === 'b' ? 1 : 0;
     this.raw(Buffer.from([ESC, 0x4d, font]));
+    this.raw(Buffer.from([FS, 0x28, 0x41, 0x02, 0x00, 0x30, font]));
     return this;
   }
 
@@ -126,12 +127,14 @@ export class EscPosBuilder {
     doubleWidth = false,
     underline = false
   } = {}) {
-    const n = (String(font).toLowerCase() === 'b' ? 1 : 0)
+    const fontVal = String(font).toLowerCase() === 'b' ? 1 : 0;
+    const n = fontVal
       | (bold ? 0x08 : 0)
       | (doubleHeight ? 0x10 : 0)
       | (doubleWidth ? 0x20 : 0)
       | (underline ? 0x80 : 0);
     this.raw(Buffer.from([ESC, 0x21, n]));
+    this.raw(Buffer.from([FS, 0x28, 0x41, 0x02, 0x00, 0x30, fontVal]));
     return this;
   }
 
@@ -174,7 +177,9 @@ export class EscPosBuilder {
   }
 
   smallText(enabled) {
-    this.raw(Buffer.from([ESC, 0x4D, enabled ? 1 : 0]));
+    const font = enabled ? 1 : 0;
+    this.raw(Buffer.from([ESC, 0x4d, font]));
+    this.raw(Buffer.from([FS, 0x28, 0x41, 0x02, 0x00, 0x30, font]));
     return this;
   }
 
@@ -681,6 +686,8 @@ function updateModalState(state, buffer) {
       state.sizeMagW = ((buffer[2] >> 4) & 7) + 1;
       state.sizeMagH = (buffer[2] & 7) + 1;
     }
+  } else if (buffer.length === 7 && buffer[0] === FS && buffer[1] === 0x28 && buffer[2] === 0x41 && buffer[5] === 0x30) {
+    state.font = buffer[6];
   }
 }
 
@@ -692,6 +699,7 @@ function modalPreamble(state) {
     Buffer.from([ESC, 0x20, state.charSpacing]),
     Buffer.from([ESC, 0x61, state.align]),
     Buffer.from([ESC, 0x4d, state.font]),
+    Buffer.from([FS, 0x28, 0x41, 0x02, 0x00, 0x30, state.font]),
     Buffer.from([ESC, 0x45, state.bold]),
     Buffer.from([ESC, 0x2d, state.underline]),
     Buffer.from([GS, 0x42, state.invert]),

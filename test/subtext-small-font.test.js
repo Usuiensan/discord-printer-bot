@@ -32,7 +32,15 @@ flush();
 i += 2;
 } else if (b === 0x1c) {
 flush();
-i += bytes[i + 1] === 0x26? 1: 2;
+if (bytes[i + 1] === 0x28) {
+  const payloadLen = (bytes[i + 3] ?? 0) + (bytes[i + 4] ?? 0) * 256;
+  if (bytes[i + 2] === 0x41 && payloadLen >= 2 && bytes[i + 5] === 0x30) {
+    font = bytes[i + 6];
+  }
+  i += 4 + payloadLen;
+} else {
+  i += bytes[i + 1] === 0x26 ? 1 : 2;
+}
 } else if (b === 0x0a || b === 0x0d) {
 flush();
 } else {
@@ -85,6 +93,20 @@ test('explicit!font b command still selects Font B', async () => {
 const message = {...NEWS_MESSAGE, content: '!font b\n小さい文字で出す行'};
 const { bytes} = await buildPrintJob(message, baseConfig(false), { printHeader: false});
 assert.equal(bytes.includes(Buffer.from([0x1b, 0x4d, 0x01])), true);
+assert.equal(bytes.includes(Buffer.from([0x1c, 0x28, 0x41, 0x02, 0x00, 0x30, 0x01])), true);
+});
+
+test('inline <<全角>> emits Kanji Font B (FS ( A) and restores Kanji Font A', async () => {
+const message = {...NEWS_MESSAGE, content: '通常<<小さい漢字>>通常'};
+const { bytes } = await buildPrintJob(message, baseConfig(false), { printHeader: false });
+assert.equal(bytes.includes(Buffer.from([0x1c, 0x28, 0x41, 0x02, 0x00, 0x30, 0x01])), true, 'selects Kanji Font B');
+assert.equal(bytes.includes(Buffer.from([0x1c, 0x28, 0x41, 0x02, 0x00, 0x30, 0x00])), true, 'restores Kanji Font A');
+const runs = fontRuns(bytes).slice(-3);
+assert.deepEqual(runs, [
+  { text: '通常', font: 0 },
+  { text: '小さい漢字', font: 1 },
+  { text: '通常', font: 0 }
+]);
 });
 
 for (const rotate180 of [false, true]) {

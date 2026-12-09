@@ -53,7 +53,7 @@ test('rotate180 reverses line segments and keeps the cut at the end', () => {
 
   assert.deepEqual([...bytes.subarray(0, 2)], [0x1b, 0x40]);
   assert.notEqual(bytes.indexOf(Buffer.from([0x1b, 0x7b, 0x01])), -1);
-  assert.ok(bytes.indexOf(Buffer.from('B')) < bytes.indexOf(Buffer.from('A')));
+  assert.ok(bytes.indexOf(Buffer.from('B\n')) < bytes.indexOf(Buffer.from('A\n')));
   assert.deepEqual([...bytes.subarray(-2)], [0x1b, 0x69]);
 });
 
