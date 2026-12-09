@@ -62,3 +62,65 @@ test('still blocks dangerous device-setting commands for non-admin users', () =>
   );
   assert.deepEqual(adminOk.bytes, Buffer.from('1D2845030001494E', 'hex'));
 });
+
+test('accepts valid length-prefixed commands like FS ( A and GS v 0', () => {
+  const kanjiFontB = parseRawEscposMessageCommand(
+    { author: { id: 'u1' }, content: '!raw-escpos 1C284102003001 1B40' },
+    baseConfig
+  );
+  assert.equal(kanjiFontB.bytes.length, 9);
+
+  // GS v 0: 1 byte wide x 2 dots tall => 2 data bytes
+  const raster = parseRawEscposMessageCommand(
+    { author: { id: 'u1' }, content: '!raw-escpos 1D76300001000200FFFF' },
+    baseConfig
+  );
+  assert.equal(raster.bytes.length, 10);
+});
+
+test('rejects pL/pH mismatch, oversized payload, and truncated commands to prevent printer freeze', () => {
+  // FS ( A declares pL=5, pH=0 but only provides 2 bytes
+  assert.throws(
+    () => parseRawEscposMessageCommand(
+      { author: { id: 'u1' }, content: '!raw-escpos 1C284105003001' },
+      baseConfig
+    ),
+    /フリーズ防止/
+  );
+
+  // GS ( k declares payloadLen=4095 (> 2048 limit)
+  assert.throws(
+    () => parseRawEscposMessageCommand(
+      { author: { id: 'u1' }, content: '!raw-escpos 1D286BFF0F315030' },
+      baseConfig
+    ),
+    /規格外/
+  );
+
+  // GS v 0 raster width exceeds 72 bytes (100 bytes wide)
+  assert.throws(
+    () => parseRawEscposMessageCommand(
+      { author: { id: 'u1' }, content: '!raw-escpos 1D7630006400010000' },
+      baseConfig
+    ),
+    /規格外/
+  );
+
+  // Truncated ESC M (missing parameter byte)
+  assert.throws(
+    () => parseRawEscposMessageCommand(
+      { author: { id: 'u1' }, content: '!raw-escpos 1B4D' },
+      baseConfig
+    ),
+    /データ長不足/
+  );
+
+  // GS k barcode (Code128, m=73) declares n=5 but only provides 2 bytes
+  assert.throws(
+    () => parseRawEscposMessageCommand(
+      { author: { id: 'u1' }, content: '!raw-escpos 1D6B49054142' },
+      baseConfig
+    ),
+    /データ長不足/
+  );
+});
