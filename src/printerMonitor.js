@@ -1,4 +1,6 @@
 const OFFLINE_PROBLEM = 'オフライン';
+// 状態取得失敗（応答なし）も、単独ならオフラインと同じ猶予判定にする
+const OFFLINE_LIKE_PROBLEMS = new Set([OFFLINE_PROBLEM, '状態不明']);
 
 // Wi-Fi接続では一時的な切断・再接続で「オフライン」が数時間おきに
 // 短時間だけ出ることがあるため、オフライン単独の場合は連続検出回数では
@@ -53,8 +55,8 @@ export function createPrinterMonitorTracker(options = {}) {
       }
 
       consecutiveFailures += 1;
-      const offlineOnly = problems.length === 1 && problems[0] === OFFLINE_PROBLEM;
-      if (!problems.includes(OFFLINE_PROBLEM)) {
+      const offlineOnly = problems.length === 1 && OFFLINE_LIKE_PROBLEMS.has(problems[0]);
+      if (!problems.some((problem) => OFFLINE_LIKE_PROBLEMS.has(problem))) {
         offlineSince = null;
         offlineNotified = false;
       }
@@ -73,7 +75,7 @@ export function createPrinterMonitorTracker(options = {}) {
       }
 
       notifiedProblemKey = problemKey;
-      if (problems.includes(OFFLINE_PROBLEM)) offlineNotified = true;
+      if (problems.some((problem) => OFFLINE_LIKE_PROBLEMS.has(problem))) offlineNotified = true;
       return {
         type: 'problem',
         problems,

@@ -12,6 +12,11 @@ const RAW_PRINT_SCRIPT = join(__dirname, '..', 'tools', 'rawprint.ps1');
 const PRINTER_STATUS_SCRIPT = join(__dirname, '..', 'tools', 'printer-status.ps1');
 const OPOS_STATUS_SCRIPT = join(__dirname, '..', 'tools', 'opos-status.ps1');
 const RETRYABLE_PRINTER_PROBLEMS = new Set([
+  // 状態取得そのものが失敗した（応答なし等）場合。プリンターが実際に
+  // オフラインと報告した場合（HARD側の「オフライン」）とは区別する。
+  // 印刷直後は印字中で状態応答が遅れることがあり、これをオフライン＝
+  // 印刷失敗と誤報しないため。
+  '状態不明',
   'エラー',
   '印刷中止中',
   '印刷ジョブ処理中',
@@ -276,7 +281,7 @@ async function checkLinuxUsbPrinterProblems(options = {}) {
     return describeEscposRealtimeStatus(status);
   } catch (error) {
     console.warn(`Linux USB printer status check failed: ${error.message}`);
-    return ['オフライン'];
+    return ['状態不明'];
   }
 }
 
@@ -287,7 +292,7 @@ async function checkNetworkPrinterProblems(options = {}) {
     return describeEscposRealtimeStatus(status);
   } catch (error) {
     console.warn(`Network printer status check failed: ${error.message}`);
-    return ['オフライン'];
+    return ['状態不明'];
   }
 }
 
@@ -298,7 +303,7 @@ async function checkEposPrinterProblems(options = {}) {
     return describeEposResultProblems(result);
   } catch (error) {
     console.warn(`ePOS printer status check failed: ${error.message}`);
-    return ['オフライン'];
+    return ['状態不明'];
   }
 }
 
@@ -909,6 +914,11 @@ async function waitForPrinterSettled(printerName, options = {}) {
 
     if (attempt < attempts) {
       await sleep(delayMs);
+    } else if (transientProblems.every((problem) => problem === '状態不明')) {
+      // 印刷データは送信済みで、状態が確認できないだけ。失敗と誤報せず
+      // 成功として扱う（本当に止まっていれば監視側が継続検出で通知する）。
+      console.warn('Printer status could not be confirmed after print; treating as printed');
+      return;
     } else if (transientProblems.length > 0) {
       const error = printerStatusError('プリンタエラー', transientProblems);
       error.retryable = false;

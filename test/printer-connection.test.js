@@ -315,3 +315,68 @@ test('ePOS spooler registration without print-complete bit is not success', asyn
     await closeServer(server);
   }
 });
+
+test('post-print status timeout is not reported as a print failure', async () => {
+  // 実例 (2026-12-12): 印字は成功していたのに、印刷直後の状態確認
+  // (DLE EOT) がタイムアウトして「プリンタエラー: オフライン」と誤報した。
+  const prints = [];
+  let statusConnections = 0;
+  const server = createTcpServer((socket) => {
+    let buffer = Buffer.alloc(0);
+    let isStatus = null;
+    socket.on('data', (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      if (isStatus === null) {
+        isStatus = buffer[0] === 0x10 && buffer[1] === 0x04;
+        if (isStatus) statusConnections += 1;
+      }
+      if (!isStatus) {
+        prints.push(Buffer.from(buffer));
+        buffer = Buffer.alloc(0);
+        return;
+      }
+      // 印刷前の状態確認 (1回目) だけ応答し、印刷後は無応答にする
+      if (statusConnections > 1) return;
+      while (buffer.length >= 3 && buffer[0] === 0x10 && buffer[1] === 0x04) {
+        const request = buffer[2];
+        buffer = buffer.subarray(3);
+        socket.write(Buffer.from([NORMAL_STATUS_BYTES[request - 1]]));
+      }
+    });
+  });
+  const port = await listen(server);
+  try {
+    const payload = Buffer.from([0x1b, 0x40, 0x43, 0x0a]);
+    await sendRawToNetworkPrinter(payload, {
+      printerBackend: 'network',
+      networkPrinterHost: '127.0.0.1',
+      networkPrinterPort: port,
+      networkStatusTimeoutMs: 100,
+      networkPrinterTimeoutMs: 1000,
+      printRetryAttempts: 2,
+      printRetryDelayMs: 100
+    });
+    assert.equal(prints.length, 1);
+    assert.deepEqual(prints[0], payload);
+  } finally {
+    await closeServer(server);
+  }
+});
+
+test('unanswered status check is unknown, not offline', async () => {
+  const server = createTcpServer((socket) => {
+    socket.on('data', () => {});
+  });
+  const port = await listen(server);
+  try {
+    const problems = await checkPrinterProblems('', {
+      printerBackend: 'network',
+      networkPrinterHost: '127.0.0.1',
+      networkPrinterPort: port,
+      networkStatusTimeoutMs: 100
+    });
+    assert.deepEqual(problems, ['状態不明']);
+  } finally {
+    await closeServer(server);
+  }
+});
