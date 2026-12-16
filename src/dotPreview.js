@@ -249,11 +249,11 @@ export async function renderDotPreviewPng(lines, config = {}) {
   totalHeight = Math.min(MAX_HEIGHT_DOTS, Math.max(40, totalHeight));
 
   const pixels = new Uint8Array(width * totalHeight).fill(255);
-  const setDot = (x, y) => {
-    if (x >= 0 && x < width && y >= 0 && y < totalHeight) pixels[y * width + x] = 0;
+  const setDot = (x, y, value = 0) => {
+    if (x >= 0 && x < width && y >= 0 && y < totalHeight) pixels[y * width + x] = value;
   };
 
-  const drawGlyph = (glyph, dx, dy, sizeX, sizeY) => {
+  const drawGlyph = (glyph, dx, dy, sizeX, sizeY, value = 0) => {
     for (let gy = 0; gy < glyph.height; gy += 1) {
       const bits = glyph.rows[gy];
       if (!bits) continue;
@@ -261,7 +261,7 @@ export async function renderDotPreviewPng(lines, config = {}) {
         if (bits & (1 << (glyph.width - 1 - gx))) {
           for (let sx = 0; sx < sizeX; sx += 1) {
             for (let sy = 0; sy < sizeY; sy += 1) {
-              setDot(dx + gx * sizeX + sx, dy + gy * sizeY + sy);
+              setDot(dx + gx * sizeX + sx, dy + gy * sizeY + sy, value);
             }
           }
         }
@@ -296,14 +296,22 @@ export async function renderDotPreviewPng(lines, config = {}) {
     let cursor = startDots;
     for (const { char, glyph, style } of items) {
       const advanceDots = glyph.advance * sizeX;
+      if (style.invert) {
+        // GS B reverse printing: black cell, white glyph. The cell
+        // spans the full pitch band so consecutive inverted characters
+        // (including spaces) form a continuous strip like on paper.
+        for (let y = bandY; y < bandY + pitch; y += 1) {
+          for (let x = cursor; x < cursor + advanceDots; x += 1) setDot(x, y);
+        }
+      }
       if (char !== ' ' && char !== '　') {
         const dx = cursor + Math.round((advanceDots - glyph.width * sizeX) / 2);
         const dy = bandY + pitch - glyph.height * sizeY;
-        drawGlyph(glyph, dx, dy, sizeX, sizeY);
+        drawGlyph(glyph, dx, dy, sizeX, sizeY, style.invert ? 255 : 0);
       }
       if (style.underline) {
         const underlineY = bandY + pitch - 2;
-        for (let x = cursor; x < cursor + advanceDots; x += 1) setDot(x, underlineY);
+        for (let x = cursor; x < cursor + advanceDots; x += 1) setDot(x, underlineY, style.invert ? 255 : 0);
       }
       cursor += advanceDots;
     }

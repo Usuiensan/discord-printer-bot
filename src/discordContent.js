@@ -506,6 +506,7 @@ export function interpretPrintBytes(bytes, config = {}) {
     bold: false,
     underline: false,
     small: false,
+    invert: false,
     sizeX: 1,
     sizeY: 1,
     lineSpacingDots: 30 // ESC/POS default line spacing
@@ -540,6 +541,7 @@ export function interpretPrintBytes(bytes, config = {}) {
       bytes: [],
       bold: state.bold,
       underline: state.underline,
+      invert: state.invert,
       small: state.small,
       sizeX: state.sizeX,
       sizeY: state.sizeY,
@@ -569,13 +571,13 @@ export function interpretPrintBytes(bytes, config = {}) {
           const pad = Math.max(0, startColumn - currentColumn);
           if (pad > 0) {
             text += ' '.repeat(pad);
-            for (let p = 0; p < pad; p += 1) charStyles.push({ bold: false, underline: false, small: r.small });
+            for (let p = 0; p < pad; p += 1) charStyles.push({ bold: false, underline: false, invert: false, small: r.small });
             currentColumn += pad;
           }
         }
         text += r.text;
         for (const _char of Array.from(r.text)) {
-          charStyles.push({ bold: r.bold, underline: r.underline, small: r.small });
+          charStyles.push({ bold: r.bold, underline: r.underline, invert: r.invert, small: r.small });
         }
         currentColumn += runColumns(r);
       }
@@ -741,6 +743,11 @@ export function interpretPrintBytes(bytes, config = {}) {
         state.sizeX = (n >> 4) + 1;
         state.sizeY = (n & 0x0f) + 1;
         i += 3;
+      } else if (cmd === 0x42) {
+        // GS B: white/black reverse printing. Only bit 0 matters.
+        flushRun();
+        state.invert = ((data[i + 2] ?? 0) & 0x01) !== 0;
+        i += 3;
       } else if (cmd === 0x48) {
         barcodeHri = ['none', 'above', 'below', 'both'][data[i + 2] ?? 2] ?? 'below';
         i += 3;
@@ -838,7 +845,7 @@ export function interpretPrintBytes(bytes, config = {}) {
         // argument bytes: four bytes in total.
         i += 4;
       } else {
-        // GS B and any other 3-byte GS command.
+        // Any other 3-byte GS command.
         i += 3;
       }
       continue;

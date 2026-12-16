@@ -116,3 +116,16 @@ test('preview follows production for symbol-only and empty documents', async () 
   const qr = await buildPreviewText(message('!preview\n!qr https://example.com'), config);
   assert.equal(qr, '[QRコード]');
 });
+
+test('preview interprets GS B reverse printing into char styles', () => {
+  const bytes = Buffer.concat([
+    Buffer.from('AB', 'ascii'),
+    Buffer.from([0x1d, 0x42, 0x01]),
+    Buffer.from('CD', 'ascii'),
+    Buffer.from([0x1d, 0x42, 0x00]),
+    Buffer.from('E\n', 'ascii')
+  ]);
+  const lines = interpretPrintBytes(bytes, config);
+  assert.equal(lines[0].text, 'ABCDE');
+  assert.deepEqual(lines[0].charStyles.map((style) => style.invert), [false, false, true, true, false]);
+});
