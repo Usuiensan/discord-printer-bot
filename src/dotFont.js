@@ -1,13 +1,13 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import iconv from 'iconv-lite';
 
 // Dot-matrix glyphs for the preview, sized to the Epson TM-T70II
 // built-in fonts (58mm model, 416-dot printable width):
-//   Font A (normal): ANK 12x24, kanji 24x24  -> Efont Biwidth 24
-//   Font B (small):  ANK 8x16,  kanji 16x16  -> Shinonome Gothic
-// Both are designed bitmap fonts (public domain), the same kind of
-// fixed dot grid a receipt printer's built-in font uses.
+//   Font A (normal): ANK 12x24, kanji 24x24  -> Gothic Dot 24
+//   Font B (small):  ANK 8x16,  kanji 16x16  -> Gothic Dot 16
+// Both are BIZ UDGothic (the gothic face the raster print path uses)
+// rasterized into the printer's dot cells ahead of time; see
+// assets/fonts/README.md and tools/generate-dot-fonts.py.
 
 export const DOT_FONT_SETS = {
   a: { height: 24, halfWidth: 12, fullWidth: 24 },
@@ -15,9 +15,8 @@ export const DOT_FONT_SETS = {
 };
 
 const FONT_FILES = {
-  a: fileURLToPath(new URL('../assets/fonts/efont-b24.bdf', import.meta.url)),
-  bFull: fileURLToPath(new URL('../assets/fonts/shnmk16.bdf', import.meta.url)),
-  bHalf: fileURLToPath(new URL('../assets/fonts/shnm8x16.bdf', import.meta.url))
+  a: fileURLToPath(new URL('../assets/fonts/gothic-dot24.bdf', import.meta.url)),
+  b: fileURLToPath(new URL('../assets/fonts/gothic-dot16.bdf', import.meta.url))
 };
 
 let glyphSetsPromise = null;
@@ -27,7 +26,7 @@ let glyphSetsPromise = null;
 // Extended (U+00C0-024F) and half-width Katakana occupies the printer's
 // full-width (double-byte) cell. Glyph advances and the missing-glyph
 // box follow this predicate, so characters the bundled fonts carry at
-// a narrower design width (e.g. Efont's Greek and Cyrillic) still
+// a narrower design width (e.g. Greek and Cyrillic) still
 // advance by the full cell the paper uses.
 export function isFullWidthDotChar(char) {
   const codePoint = char.codePointAt(0);
@@ -96,30 +95,13 @@ function parseBdf(text) {
 }
 
 async function loadGlyphSets() {
-  const [aText, bFullText, bHalfText] = await Promise.all([
+  const [aText, bText] = await Promise.all([
     readFile(FONT_FILES.a, 'utf8'),
-    readFile(FONT_FILES.bFull, 'utf8'),
-    readFile(FONT_FILES.bHalf, 'utf8')
+    readFile(FONT_FILES.b, 'utf8')
   ]);
-  // Font A: the Efont file is keyed by Unicode directly.
+  // Both files are keyed by Unicode code point directly.
   const a = parseBdf(aText);
-  // Font B: Shinonome files are keyed by JIS codes. JIS X 0208 converts
-  // to Unicode through EUC-JP.
-  const b = new Map();
-  for (const [jisCode, glyph] of parseBdf(bFullText)) {
-    const hi = (jisCode >> 8) & 0xff;
-    const lo = jisCode & 0xff;
-    const uni = iconv.decode(Buffer.from([hi | 0x80, lo | 0x80]), 'euc-jp');
-    if (uni && uni.length === 1) {
-      const codePoint = uni.codePointAt(0);
-      if (codePoint >= 0x20) b.set(codePoint, glyph);
-    }
-  }
-  // JIS X 0201: 0x00-0x7F are ASCII, 0xA1-0xDF are half-width kana.
-  for (const [code, glyph] of parseBdf(bHalfText)) {
-    const codePoint = code >= 0xa1 && code <= 0xdf ? 0xff61 + (code - 0xa1) : code;
-    if (codePoint >= 0x20 && !b.has(codePoint)) b.set(codePoint, glyph);
-  }
+  const b = parseBdf(bText);
   // The printer's Japanese character set renders byte 0x5C as ¥.
   for (const map of [a, b]) {
     const backslash = map.get(0x5c);

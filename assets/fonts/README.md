@@ -3,21 +3,26 @@
 Bitmap fonts used by the dot-accurate preview (`src/dotFont.js`), sized
 to match the Epson TM-T70II built-in fonts:
 
-- Font A (normal): ANK 12x24, kanji 24x24
-- Font B (small): ANK 8x16, kanji 16x16
+- Font A (normal): ANK 12x24, kanji 24x24 — `gothic-dot24.bdf`
+- Font B (small): ANK 8x16, kanji 16x16 — `gothic-dot16.bdf`
 
-## Font A: `efont-b24.bdf`
+Both are BIZ UDGothic — the same gothic face the raster print path
+uses — rasterized into the printer's dot cells ahead of time, so the
+preview is gothic like the printed output instead of the mincho
+bitmap fonts bundled before. The repertoire matches those former
+fonts: JIS X 0208 plus ASCII and Latin-1 (Font A) / half-width
+katakana (Font B), keyed by Unicode code point.
 
-Efont Biwidth 24 (full-width 24x24, half-width 12x24, ISO10646),
-subsetted to the printer's repertoire (JIS X 0208 + Latin-1 + general
-punctuation). From the /efont/ project (public domain).
-Source: Debian package `xfonts-efont-unicode`.
+Regenerate with `tools/generate-dot-fonts.py` (needs Pillow and
+fontTools):
 
-## Font B: Shinonome
+```
+python3 tools/generate-dot-fonts.py /path/to/BIZUDGothic-Regular.ttf /path/to/DejaVuSans.ttf
+```
 
-- `shnmk16.bdf` — Shinonome Gothic 16 (full-width, JIS X 0208)
-- `shnm8x16.bdf` — Shinonome Gothic 8x16 (half-width, JIS X 0201)
+The second font covers the few punctuation code points BIZ UDGothic
+lacks or maps to an empty glyph (e.g. U+2017, U+203E).
 
-Shinonome Font (東雲フォント), originally by Yasuyuki Furukawa and
-maintained by /efont/. License: public domain.
-Source: http://openlab.ring.gr.jp/efont/shinonome/
+BIZ UDGothic is Copyright 2022 The BIZ UDGothic Project Authors and
+licensed under the SIL Open Font License 1.1; see `OFL.txt`. These
+derived bitmap fonts are distributed under the same license.

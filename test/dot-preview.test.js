@@ -67,13 +67,13 @@ test('dot glyphs match the TM-T70II built-in font sizes', async () => {
   assert.equal(kanji.width, 24);
   assert.equal(kanji.height, 24);
   assert.ok(kanji.rows.some((row) => row !== 0), 'kanji glyph must have ink');
-  // The exact Efont row pattern: the missing-glyph fallback box has the
+  // The exact Gothic Dot 24 row pattern: the missing-glyph fallback box has the
   // same dimensions and also has ink, so dimensions alone cannot prove
   // the bundled glyph was decoded.
   assert.deepEqual(kanji.rows, [
-    49152, 28672, 24576, 25344, 1081216, 1047552, 49152, 50176,
-    34304, 34304, 49024, 117856, 165936, 301080, 561176, 1089548,
-    1097740, 2146316, 2146316, 2179096, 2514968, 3956784, 3145824, 896
+    0, 24576, 24576, 24576, 2097144, 2097144, 24576, 24576,
+    65280, 65504, 254448, 508856, 967452, 1885980, 1633804, 3210252,
+    3176460, 3174428, 3203128, 2080880, 2033632, 1920, 0, 0
   ]);
   const ascii = await getDotGlyph('A');
   assert.equal(ascii.width, 12);
@@ -82,15 +82,15 @@ test('dot glyphs match the TM-T70II built-in font sizes', async () => {
   const yen = await getDotGlyph('¥');
   assert.equal(yen.width, 12);
   assert.ok(yen.rows.some((row) => row !== 0), 'yen sign resolves to the 0x5C glyph');
-  // Font B: kanji 16x16, ANK 8x16 (Shinonome).
+  // Font B: kanji 16x16, ANK 8x16 (Gothic Dot 16).
   const kanjiB = await getDotGlyph('あ', true);
   assert.equal(kanjiB.width, 16);
   assert.equal(kanjiB.height, 16);
-  // The exact Shinonome row pattern, reached through the JIS -> EUC-JP ->
-  // Unicode conversion; the fallback box would pass a size/ink check.
+  // The exact Gothic Dot 16 row pattern; the fallback box would pass
+  // a size/ink check.
   assert.deepEqual(kanjiB.rows, [
-    512, 512, 608, 8064, 512, 576, 1008, 1096,
-    3140, 5250, 9346, 8962, 9476, 6168, 96, 0
+    0, 256, 256, 8188, 768, 768, 2040, 3876,
+    6950, 13126, 13190, 14092, 7228, 112, 0, 0
   ]);
   const asciiB = await getDotGlyph('A', true);
   assert.equal(asciiB.width, 8);
