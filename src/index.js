@@ -29,6 +29,7 @@ import {
 } from './localLlm.js';
 import { checkPrinterProblems, isPrintInProgress, repairPrinterConnection, sendRawToPrinter, verifyPrinterCanBeEjected } from './printer.js';
 import { startPrintServer } from './printServer.js';
+import { CarGateway } from './carGateway.js';
 import { createPrinterMonitorTracker, shouldPausePrinterMonitor } from './printerMonitor.js';
 import { createPrintBatcher } from './printBatcher.js';
 import { isOwnBotMessage } from './messageFilters.js';
@@ -59,6 +60,12 @@ const EJECT_COMMAND = new SlashCommandBuilder()
 const FIX_COMMAND = new SlashCommandBuilder()
   .setName('fix')
   .setDescription('再接続したプリンターを復旧します');
+const CAR_COMMAND = new SlashCommandBuilder()
+  .setName('car')
+  .setDescription('車内モードON: 印刷ジョブをスマホの車内ゲートウェイへ送ります');
+const HOME_COMMAND = new SlashCommandBuilder()
+  .setName('home')
+  .setDescription('車内モードOFF: 自宅プリンターへ印刷します');
 
 const client = new Client({
   intents: [
@@ -78,6 +85,23 @@ let printerMonitorRunning = false;
 let printerMonitorPausedUntil = 0;
 let latestPrinterProblems = [];
 let printerEjected = false;
+const carGateway = config.carGatewayEnabled
+  ? new CarGateway({
+      token: config.carGatewayToken,
+      statePath: config.carGatewayStatePath,
+      ackTimeoutMs: config.carGatewayAckTimeoutMs
+    })
+  : null;
+
+// 車内モード中はスマホゲートウェイへ、それ以外は自宅プリンターへ送る。
+// ドロワー開放だけは自宅設備なので車内モードでも自宅へ送る（openDrawer参照）。
+async function sendPrintBytes(bytes, options = {}) {
+  if (carGateway?.isCarMode()) {
+    await carGateway.enqueue(bytes, options.label ?? 'print');
+    return;
+  }
+  await sendRawToPrinter(bytes, config.printerName, options);
+}
 const printerMonitorTracker = createPrinterMonitorTracker({
   failureThreshold: config.printerMonitorFailureThreshold,
   offlineGraceMs: config.printerMonitorOfflineGraceMs,
@@ -203,7 +227,7 @@ function enqueuePrint(message) {
       if (copyIndex === 0) printImages.push(...(job.printImages ?? []));
       usesPrintNumber ||= job.usesPrintNumber ?? true;
       updatesMergeState ||= job.updatesMergeState ?? true;
-      await sendRawToPrinter(job.bytes, config.printerName, {
+      await sendPrintBytes(job.bytes, {
         ...config,
         onRetry: async (retry) => {
           if (retryNotified) return;
@@ -256,9 +280,8 @@ function enqueuePrintBatch(messages) {
     }
 
     let retryNotified = false;
-    await sendRawToPrinter(
+    await sendPrintBytes(
       Buffer.concat(jobs.map(({ job }) => job.bytes)),
-      config.printerName,
       {
         ...config,
         onRetry: async (retry) => {
@@ -318,7 +341,7 @@ function enqueueMemberJoinPrint(member) {
     const { bytes, warnings } = await buildMemberJoinPrintJob(member, config, {
       printNumber
     });
-    await sendRawToPrinter(bytes, config.printerName, {
+    await sendPrintBytes(bytes, {
       ...config,
       onRetry: async (retry) => {
         if (retryNotified) return;
@@ -366,7 +389,7 @@ function enqueueReprint(message, targetMessage) {
       if (copyIndex === 0) printImages.push(...(job.printImages ?? []));
       usesPrintNumber ||= job.usesPrintNumber ?? true;
       updatesMergeState ||= job.updatesMergeState ?? true;
-      await sendRawToPrinter(job.bytes, config.printerName, {
+      await sendPrintBytes(job.bytes, {
         ...config,
         onRetry: async (retry) => {
           if (retryNotified) return;
@@ -397,7 +420,7 @@ function enqueueReprint(message, targetMessage) {
 function enqueueRawEscposPrint(message, rawCommand) {
   return enqueuePrintJob(message, 'raw-escpos', async () => {
     let retryNotified = false;
-    await sendRawToPrinter(rawCommand.bytes, config.printerName, {
+    await sendPrintBytes(rawCommand.bytes, {
       ...config,
       onRetry: async (retry) => {
         if (retryNotified) return;
@@ -595,6 +618,13 @@ client.once(Events.ClientReady, async (readyClient) => {
   console.log(`OPOS status: ${config.oposStatusEnabled ? `enabled (${config.oposLogicalName || 'no logical name'})` : 'disabled'}`);
   await registerCommands(readyClient);
   await startEmbeddedPrintServer();
+  if (carGateway) {
+    try {
+      await carGateway.start({ host: config.carGatewayHost, port: config.carGatewayPort });
+    } catch (error) {
+      console.error('Failed to start car gateway:', error);
+    }
+  }
   startPrinterMonitor(readyClient);
   void catchupMissedMessages(readyClient);
 });
@@ -611,7 +641,7 @@ async function startEmbeddedPrintServer() {
       port: config.printServerPort,
       token: config.printServerToken,
       print: async (bytes) => {
-        await sendRawToPrinter(bytes, config.printerName, config);
+        await sendPrintBytes(bytes, config);
         printerMonitorPausedUntil = Date.now() + config.printerMonitorPostPrintPauseMs;
       }
     });
@@ -692,6 +722,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
     if (interaction.commandName === 'fix') {
       await handleFixCommand(interaction);
+      return;
+    }
+    if (interaction.commandName === 'car' || interaction.commandName === 'home') {
+      await handleCarModeCommand(interaction, interaction.commandName === 'car');
     }
     return;
   }
@@ -1030,7 +1064,7 @@ async function registerCommands(readyClient) {
       ? (await readyClient.guilds.fetch(config.guildId)).commands
       : readyClient.application.commands;
     const commands = await commandManager.fetch();
-    for (const commandDefinition of [SLOT_COMMAND, DRAWER_OPEN_COMMAND, EJECT_COMMAND, FIX_COMMAND]) {
+    for (const commandDefinition of [SLOT_COMMAND, DRAWER_OPEN_COMMAND, EJECT_COMMAND, FIX_COMMAND, CAR_COMMAND, HOME_COMMAND]) {
       const existing = commands.find((command) => command.name === commandDefinition.name && command.type === 1);
       if (existing) {
         await commandManager.edit(existing.id, commandDefinition.toJSON());
@@ -1196,6 +1230,23 @@ async function handleFixCommand(interaction) {
   }
 }
 
+async function handleCarModeCommand(interaction, enabled) {
+  if (!carGateway) {
+    await interaction.reply({
+      content: '車内ゲートウェイが無効です（CAR_GATEWAY_ENABLED=1 と CAR_GATEWAY_TOKEN が必要）。',
+      flags: MessageFlags.Ephemeral | MessageFlags.SuppressNotifications
+    });
+    return;
+  }
+  await carGateway.setCarMode(enabled);
+  await interaction.reply({
+    content: enabled
+      ? '車内モードON: 以後の印刷ジョブはスマホの車内ゲートウェイへ送ります。'
+      : '車内モードOFF: 以後の印刷ジョブは自宅プリンターへ送ります。',
+    flags: MessageFlags.SuppressNotifications
+  });
+}
+
 function isPrinterAdmin(interaction) {
   return config.rawEscposAdminUserIds.includes(interaction.user.id)
     || interaction.memberPermissions?.has(PermissionsBitField.Flags.Administrator) === true;
@@ -1227,7 +1278,7 @@ function enqueueSlotPrint(interaction, content, winning) {
       messageSnapshots: new Map()
     };
     const job = await buildPrintJob(message, config, { printHeader: true, printNumber });
-    await sendRawToPrinter(job.bytes, config.printerName, config);
+    await sendPrintBytes(job.bytes, config);
     await commitPrintNumber(printNumber);
     if (winning) {
       try {
@@ -1343,6 +1394,7 @@ function startPrinterMonitor(readyClient) {
 
 async function checkAndNotifyPrinterStatus(readyClient) {
   if (printerEjected) return;
+  if (carGateway?.isCarMode()) return; // 車内モード中は自宅プリンター不在が正常
   if (printerMonitorRunning) return;
   if (isPrintInProgress()) return;
   if (shouldPausePrinterMonitor({

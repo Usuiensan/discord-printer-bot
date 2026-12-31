@@ -54,6 +54,31 @@ TEXT_IMAGE_THRESHOLD=170
 文字画像には完全2値化を使い、添付画像・絵文字・ヘッダーには`IMAGE_DITHER_MODE`を使います。本文の折り返しは英単語と日本語の禁則処理を考慮し、行幅を超える単語だけ緊急分割します。
 画像化文字の行間は`TEXT_IMAGE_LINE_HEIGHT_DOTS + TEXT_IMAGE_LINE_GAP_DOTS`です。既定値では36ドットになります。
 
+## 車内印刷ゲートウェイ（Pixel 10a）
+
+車の中でレシートプリンターを使うための構成。印刷bot本体（Discord監視・束ね・描画）は
+CT100に残し、描画済みESC/POSジョブをスマホ常駐アプリ
+（[android-gateway](android-gateway/README.md)）へ配信する。スマホはWi-Fiテザリング先の
+TM-T70II＋UB-R04へTCP 9100で流す（USBホスト送信も可）。
+
+有効化（CT100の `.env`）:
+
+```env
+CAR_GATEWAY_ENABLED=1
+CAR_GATEWAY_HOST=0.0.0.0
+CAR_GATEWAY_PORT=8788
+CAR_GATEWAY_TOKEN=<スマホアプリと同じ長いランダム文字列>
+```
+
+- `/car` で車内モードON（以後のジョブはスマホへ）、`/home` でOFF（自宅プリンターへ）。
+  スマホアプリの開始/停止でも切り替わる。二重印刷を避けるため、車内モード中は
+  自宅プリンターへ送らない（ドロワー開放だけは自宅設備として自宅へ送る）。
+- スマホ向けAPIはBearerトークン必須。公開経路はCloudflare Tunnel
+  `print-gw.usuiensan.dev` → CT100:8788 を想定（アプリの既定URL）。
+- ジョブはスマホのACKまでキューに残り、リース期限切れで再配信される。
+  スマホ側は印刷済みジョブIDを永続化して重複印刷を防ぐ。
+- 車内モード中は自宅プリンターの状態監視通知を止める（不在が正常なため）。
+
 ## 基本
 
 普通にメッセージを投稿すると、その本文が印刷されます。

@@ -96,6 +96,9 @@ if (printerBackend === 'epos' && !eposPrinterHost) {
   throw new Error('Missing required environment variable: EPOS_PRINTER_HOST or NETWORK_PRINTER_HOST');
 }
 const discordChannelIds = discordChannelIdsEnv();
+if (boolEnv('CAR_GATEWAY_ENABLED', false) && !optionalEnv('CAR_GATEWAY_TOKEN', '')) {
+  throw new Error('Missing required environment variable: CAR_GATEWAY_TOKEN (required when CAR_GATEWAY_ENABLED=1)');
+}
 
 export const config = {
   discordToken: requireEnv('DISCORD_TOKEN'),
@@ -114,6 +117,12 @@ export const config = {
   printServerHost: optionalEnv('PRINT_SERVER_HOST', '127.0.0.1'),
   printServerPort: intEnv('PRINT_SERVER_PORT', 8787),
   printServerToken: optionalEnv('PRINT_SERVER_TOKEN', ''),
+  carGatewayEnabled: boolEnv('CAR_GATEWAY_ENABLED', false),
+  carGatewayHost: optionalEnv('CAR_GATEWAY_HOST', '0.0.0.0'),
+  carGatewayPort: portEnv('CAR_GATEWAY_PORT', 8788),
+  carGatewayToken: optionalEnv('CAR_GATEWAY_TOKEN', ''),
+  carGatewayStatePath: optionalEnv('CAR_GATEWAY_STATE_PATH', 'run/car-gateway.json'),
+  carGatewayAckTimeoutMs: intEnv('CAR_GATEWAY_ACK_TIMEOUT_MS', 900000),
   linuxPrinterDevice: optionalEnv('LINUX_PRINTER_DEVICE', '/dev/usb/lp0'),
   linuxStatusEnabled: boolEnv('LINUX_STATUS_ENABLED', true),
   linuxStatusTimeoutMs: intEnv('LINUX_STATUS_TIMEOUT_MS', 1000),
